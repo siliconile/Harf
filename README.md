@@ -4,6 +4,10 @@ Harf is Siliconile’s native macOS terminal experiment for Arabic and mixed-dir
 
 > Harf is an early-stage prototype. Arabic shaping and terminal behavior are under active development; compatibility with every interactive CLI is not guaranteed yet.
 
+## Download
+
+[Download Harf 0.5.0 for Apple silicon](https://github.com/siliconile/Harf/releases/download/v0.5.0/Harf-0.5.0-macOS-arm64.zip). Requires macOS 14 or later. The app is locally signed but not Apple-notarized; on first launch, macOS may require Control-click → **Open**.
+
 ## Run
 
 Requires macOS 14 or later and a Swift 6.2+ toolchain. The first build fetches the pinned SwiftTerm dependency and the dependencies SwiftPM resolves for it. Harf disables SwiftTerm's non-Apple graphics trait to keep that download out of the macOS build.
