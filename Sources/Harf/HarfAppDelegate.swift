@@ -19,6 +19,9 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private var metalEnabled = false
     private let notifications = HarfNotifications()
     private var changingNotificationPermission = false
+    private let updater = HarfUpdater()
+    private var updateMenuItem: NSMenuItem?
+    private var automaticUpdatesMenuItem: NSMenuItem?
     private let inheritedEnvironment: [String: String]
     private let colorDefaults: UserDefaults
     private var terminalColors: TerminalColorSettings
@@ -32,6 +35,8 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
+        updater.onStateChange = { [weak self] in self?.refreshUpdateMenu() }
+        updater.startAutomaticChecks()
         notifications.restorePresentationDelegate()
         HarfPalette.apply(terminalColors.scheme)
         createWindow()
@@ -44,6 +49,7 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updater.stopAutomaticChecks()
         titleRefresh?.cancel()
         titleRefresh = nil
         for tab in tabs { tab.close() }
@@ -537,6 +543,51 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         }
     }
 
+    @objc private func checkForUpdates(_ sender: Any?) {
+        if let release = updater.available {
+            confirmUpdate(release)
+        } else {
+            Task { await updater.check(userInitiated: true) }
+        }
+    }
+
+    @objc private func toggleAutomaticUpdates(_ sender: Any?) {
+        let enabled = !UserDefaults.standard.bool(forKey: HarfUpdater.automaticChecksPreference)
+        UserDefaults.standard.set(enabled, forKey: HarfUpdater.automaticChecksPreference)
+        if enabled { updater.startAutomaticChecks() } else { updater.stopAutomaticChecks() }
+        automaticUpdatesMenuItem?.state = enabled ? .on : .off
+    }
+
+    private func refreshUpdateMenu() {
+        guard let updateMenuItem else { return }
+        if updater.isChecking {
+            updateMenuItem.title = "Checking for Updates…"
+            updateMenuItem.isEnabled = false
+        } else if updater.isInstalling {
+            updateMenuItem.title = "Installing Update…"
+            updateMenuItem.isEnabled = false
+        } else if let release = updater.available {
+            updateMenuItem.title = "Update Harf to \(release.version)…"
+            updateMenuItem.isEnabled = true
+        } else {
+            updateMenuItem.title = "Check for Updates…"
+            updateMenuItem.isEnabled = true
+        }
+    }
+
+    private func confirmUpdate(_ release: HarfUpdater.Release) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Harf \(release.version) is available"
+        alert.informativeText = "You have version \(HarfUpdater.currentVersion). Harf will quit and reopen to finish updating."
+        alert.addButton(withTitle: "Update Now")
+        alert.addButton(withTitle: "Later")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            Task { await self.updater.install(release) }
+        }
+    }
+
     private func showMessage(_ title: String, detail: String) {
         guard let window else { return }
         let alert = NSAlert()
@@ -602,6 +653,11 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         case #selector(toggleNotifications(_:)):
             menuItem.state = notifications.enabled ? .on : .off
             return !changingNotificationPermission
+        case #selector(toggleAutomaticUpdates(_:)):
+            menuItem.state = UserDefaults.standard.bool(forKey: HarfUpdater.automaticChecksPreference) ? .on : .off
+            return true
+        case #selector(checkForUpdates(_:)):
+            return !updater.isChecking && !updater.isInstalling
         case #selector(find(_:)):
             return selectedTab?.focusedPane != nil
         default:
@@ -621,6 +677,11 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
         let app = menu("Harf")
         addItem("Color Schemes…", to: app, action: #selector(showColorSchemes(_:)), key: ",")
+        app.addItem(.separator())
+        updateMenuItem = addItem("Check for Updates…", to: app, action: #selector(checkForUpdates(_:)))
+        automaticUpdatesMenuItem = addItem("Automatically Check for Updates", to: app,
+                                           action: #selector(toggleAutomaticUpdates(_:)))
+        automaticUpdatesMenuItem?.state = UserDefaults.standard.bool(forKey: HarfUpdater.automaticChecksPreference) ? .on : .off
         app.addItem(.separator())
         app.addItem(withTitle: "Quit Harf", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let file = menu("File")

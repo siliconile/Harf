@@ -8,6 +8,14 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct HarfTests {
+    @Test func updateVersionComparisonHandlesMultipleDigits() {
+        #expect(HarfUpdater.isNewer("0.10.0", than: "0.9.9"))
+        #expect(HarfUpdater.isNewer("1.0", than: "0.99.99"))
+        #expect(!HarfUpdater.isNewer("0.5.0", than: "0.5.0"))
+        #expect(!HarfUpdater.isNewer("0.4.9", than: "0.5.0"))
+        #expect(HarfUpdater.isNewer("v0.6.0-beta.1", than: "0.5.0"))
+    }
+
     @Test func shellEnvironmentPreservesPathAndUsesUTF8Fallback() {
         let environment = shellEnvironment(from: ["PATH": "/opt/homebrew/bin:/usr/bin", "TERM": "dumb"])
         #expect(environment.contains("PATH=/opt/homebrew/bin:/usr/bin"))

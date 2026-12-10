@@ -6,7 +6,11 @@ Harf is Siliconile’s native macOS terminal experiment for Arabic and mixed-dir
 
 ## Download
 
-[Download Harf 0.5.0 for Apple silicon](https://github.com/siliconile/Harf/releases/download/v0.5.0/Harf-0.5.0-macOS-arm64.zip). Requires macOS 14 or later. The app is locally signed but not Apple-notarized; on first launch, macOS may require Control-click → **Open**.
+[Download Harf 0.5.1 for Apple silicon](https://github.com/siliconile/Harf/releases/download/v0.5.1/Harf-0.5.1-macOS-arm64.zip). Requires macOS 14 or later. The app is locally signed but not Apple-notarized; on first launch, macOS may require Control-click → **Open**.
+
+<p align="center">
+  <img src="Assets/harf-preview.gif" width="720" alt="Harf terminal showing Arabic text and side-by-side panes">
+</p>
 
 ## Run
 
@@ -21,6 +25,10 @@ open "$(swift build --configuration release --show-bin-path)/Harf.app"
 The script creates a locally signed, arm64 app on Apple Silicon. To launch it directly from the current shell, run `swift run Harf`.
 
 In Harf, run `sh /path/to/Harf/Scripts/demo.sh`. Try copying the mixed-direction lines into a text editor, typing Arabic and English at the shell prompt, and resizing to wrap the text. The standard Cmd+C and Cmd+V shortcuts operate on the selection and the shell. The shell retains its usual logical arrow-key behavior. SwiftTerm also understands DEC mode 1243 for applications that explicitly request visual arrow swapping.
+
+## Updates
+
+Harf checks GitHub Releases shortly after launch and once a day. Open **Harf → Check for Updates…** to check manually, or turn off **Automatically Check for Updates** in the same menu. Before installing, Harf verifies the release archive’s SHA-256 digest, bundle identifier, version and code signature. The update then replaces the current `Harf.app` and reopens it. If the app folder is not writable or verification fails, the installed app stays untouched and Harf offers the release page.
 
 ## Controls
 
