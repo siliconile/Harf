@@ -6,11 +6,29 @@ Harf is Siliconile’s native macOS terminal experiment for Arabic and mixed-dir
 
 ## Download
 
-[Download Harf 0.5.1 for Apple silicon](https://github.com/siliconile/Harf/releases/download/v0.5.1/Harf-0.5.1-macOS-arm64.zip). Requires macOS 14 or later. The app is locally signed but not Apple-notarized; on first launch, macOS may require Control-click → **Open**.
+[Download Harf 0.5.1 for Apple silicon](https://github.com/siliconile/Harf/releases/download/v0.5.1/Harf-0.5.1-macOS-arm64.zip). Requires macOS 14 or later. Harf is ad-hoc signed and has not been notarized by Apple.
 
 <p align="center">
   <img src="Assets/harf-preview.gif" width="720" alt="Harf terminal showing Arabic text and side-by-side panes">
 </p>
+
+### Homebrew
+
+```sh
+brew install --cask siliconile/tap/harf
+```
+
+The cask verifies the archive checksum and clears the quarantine flag on the installed Harf app. Use `brew upgrade --cask harf` for Homebrew installations so Homebrew can track the installed version.
+
+### Manual install
+
+Download the ZIP above, extract it, and move `Harf.app` to Applications. If macOS blocks the first launch, open **System Settings → Privacy & Security → Open Anyway** after trying to launch Harf. You can also clear quarantine on the copy you downloaded from the official release:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Harf.app
+```
+
+Use the actual app path if you installed it elsewhere. This affects only that app.
 
 ## Run
 
