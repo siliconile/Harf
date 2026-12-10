@@ -75,3 +75,17 @@ The new chrome is native AppKit. No periodic UI work was added. Find debounces t
 Eleven Swift tests passed, including numbered shortcuts before and after closing a tab, hiding the strip when only one tab remains, and splitting from the context menu or shortcut. A separate macOS run used a live zsh session and observed the title sequence `/private/tmp` → `sleep` → `/private/tmp`. The release bundle built and passed code signature verification.
 
 The bundle grew by 56 KiB on disk to 6.20 MiB. A local probe of 100 working-directory title reads took approximately 1.9 ms. In the app, one cancellable task samples the focused pane of each tab about once a second off the main thread while the tab strip is visible. It stops when the strip is hidden, the window is minimized, or Harf is hidden. The probe measures the lookup rather than the whole application.
+
+## Harf 0.5.1 and Ghostty 1.4.0 runtime comparison
+
+Measured on an Apple M5 MacBook Pro with 24 GiB RAM and macOS 27.2. Each app ran alone with one window and a verified 98 × 30 terminal grid. Harf used Core Graphics and Ghostty used its stock macOS renderer. Both ran the same PTY child: 16 seconds idle after an 18-second warm-up, then 6,000 lines of Arabic and English text with ANSI color over 20 seconds (462,000 input bytes in 200 paced batches). The window was visible and in front at both measurement checkpoints. Trials with different grid sizes or focus were excluded.
+
+| App process metric | Harf 0.5.1 | Ghostty 1.4.0 |
+| --- | ---: | ---: |
+| Idle RSS, median | 88.5 MiB | 115.1 MiB |
+| Idle CPU, average of one core | 0.00% | 0.25% |
+| Output RSS, median | 95.8 MiB | 119.5 MiB |
+| Output CPU, average of one core | 13.07% | 4.45% |
+| CPU time during 20 seconds of output | 2.62 s | 0.89 s |
+
+RSS was sampled twice a second. CPU is the change in cumulative app-process CPU time divided by elapsed wall time. The table averages the per-trial results for two valid Harf runs and one Ghostty run. Harf's two output runs measured 12.44–13.69% CPU and 95.6–96.1 MiB median RSS. Zero idle CPU is at the sampling tool's resolution. The figures exclude the workload process, WindowServer and GPU usage. This is a paced text output comparison with a short idle baseline, not a throughput or interactive TUI test.
