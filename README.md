@@ -18,6 +18,14 @@ Harf is Siliconile’s native macOS terminal experiment for Arabic and mixed-dir
 brew install --cask siliconile/tap/harf
 ```
 
+If Homebrew reports an untrusted tap, trust just the Harf cask and retry the install:
+
+```sh
+brew tap siliconile/tap
+brew trust --cask siliconile/tap/harf
+brew install --cask siliconile/tap/harf
+```
+
 The cask verifies the archive checksum and clears the quarantine flag on the installed Harf app. Use `brew upgrade --cask harf` for Homebrew installations so Homebrew can track the installed version.
 
 ### Manual install
