@@ -2,7 +2,7 @@ import AppKit
 import os
 
 /// PTY output arrives off the main actor. Only the first batch in a period of
-/// inactivity can schedule the UI update, even if both panes are producing output.
+/// inactivity can schedule the UI update, even if multiple panes are producing output.
 final class TabActivity: Sendable {
     private struct State: Sendable {
         var generation = 0
@@ -33,7 +33,10 @@ final class TabActivity: Sendable {
 
 @MainActor
 final class TerminalTab {
+    static let maximumPanes = 3
+
     let number: Int
+    let view = NSView()
     let split = HarfSplitView()
     let activity = TabActivity()
     private(set) var panes: [HarfTerminalView] = []
@@ -43,12 +46,56 @@ final class TerminalTab {
     var sessionTitle: String?
     var fullTitle: String { customTitle ?? sessionTitle ?? "Terminal \(number)" }
     var title: String { customTitle ?? sessionTitle.map { TerminalSessionTitle.display($0) } ?? "Terminal \(number)" }
+    private struct Zoom {
+        let frame: HarfPaneFrame
+        let parent: HarfSplitView
+        let placeholder: NSView
+        let originalMask: NSView.AutoresizingMask
+    }
+
+    private var zoom: Zoom?
+    var isZoomed: Bool { zoom != nil }
     private var frames: [ObjectIdentifier: HarfPaneFrame] = [:]
 
     init(number: Int) {
         self.number = number
         split.dividerStyle = .thin
         split.autoresizingMask = [.width, .height]
+        view.autoresizingMask = [.width, .height]
+        view.addSubview(split)
+    }
+
+    func zoomPane(_ pane: HarfTerminalView) {
+        guard panes.count > 1, zoom == nil, let frame = frames[ObjectIdentifier(pane)],
+              let parent = frame.superview as? HarfSplitView else { return }
+        let placeholder = NSView(frame: frame.frame)
+        zoom = Zoom(frame: frame, parent: parent, placeholder: placeholder, originalMask: frame.autoresizingMask)
+        replace(frame, with: placeholder, in: parent)
+        split.isHidden = true
+        frame.frame = view.bounds
+        frame.autoresizingMask = [.width, .height]
+        view.addSubview(frame)
+        view.layoutSubtreeIfNeeded()
+    }
+
+    func restoreZoom() {
+        guard let zoom else { return }
+        self.zoom = nil
+        zoom.frame.removeFromSuperview()
+        zoom.frame.autoresizingMask = zoom.originalMask
+        replace(zoom.placeholder, with: zoom.frame, in: zoom.parent)
+        split.isHidden = false
+        view.layoutSubtreeIfNeeded()
+    }
+
+    private func replace(_ old: NSView, with new: NSView, in parent: HarfSplitView) {
+        let siblings = parent.arrangedSubviews
+        guard let index = siblings.firstIndex(of: old) else { return }
+        let layout = siblings.map(\.frame)
+        parent.detach(old)
+        new.frame = layout[index]
+        parent.insertArrangedSubview(new, at: index)
+        for (view, frame) in zip(parent.arrangedSubviews, layout) { view.frame = frame }
     }
 
     var focusedPane: HarfTerminalView? {
@@ -59,26 +106,35 @@ final class TerminalTab {
         return lastFocusedPane ?? panes.first
     }
 
-    func append(_ pane: HarfTerminalView) -> HarfPaneFrame {
-        panes.append(pane)
+    func append(_ pane: HarfTerminalView, after source: HarfTerminalView?, sideBySide: Bool) -> HarfPaneFrame {
         let frame = HarfPaneFrame(terminal: pane)
-        frames[ObjectIdentifier(pane)] = frame
-        split.addArrangedSubview(frame)
-        updatePaneHeaders()
-        arrange(sideBySide: split.isVertical)
-        return frame
-    }
-
-    func arrange(sideBySide: Bool) {
-        split.isVertical = sideBySide
-        split.adjustSubviews()
-        if panes.count == 2 {
-            let length = sideBySide ? split.bounds.width : split.bounds.height
-            if length > split.dividerThickness {
-                split.setPosition((length - split.dividerThickness) / 2, ofDividerAt: 0)
+        let sourceFrame = source.flatMap { frames[ObjectIdentifier($0)] }
+        if let sourceFrame, let parent = sourceFrame.superview as? HarfSplitView,
+           let index = parent.arrangedSubviews.firstIndex(of: sourceFrame) {
+            if parent.arrangedSubviews.count == 1 {
+                parent.isVertical = sideBySide
+                parent.addArrangedSubview(frame)
+                parent.balance()
+            } else {
+                let branch = HarfSplitView(frame: sourceFrame.frame)
+                branch.dividerStyle = .thin
+                branch.isVertical = sideBySide
+                parent.detach(sourceFrame)
+                parent.insertArrangedSubview(branch, at: index)
+                branch.addArrangedSubview(sourceFrame)
+                branch.addArrangedSubview(frame)
+                parent.adjustSubviews()
+                branch.balance()
             }
+        } else {
+            split.addArrangedSubview(frame)
+            split.adjustSubviews()
         }
+        panes.append(pane)
+        frames[ObjectIdentifier(pane)] = frame
+        updatePaneHeaders()
         split.layoutSubtreeIfNeeded()
+        return frame
     }
 
     func updatePaneHeaders() {
@@ -89,11 +145,29 @@ final class TerminalTab {
     }
 
     func remove(_ pane: HarfTerminalView) {
+        restoreZoom()
         pane.closeSession()
         panes.removeAll { $0 === pane }
-        if let frame = frames.removeValue(forKey: ObjectIdentifier(pane)) {
-            split.removeArrangedSubview(frame)
-            frame.removeFromSuperview()
+        if let frame = frames.removeValue(forKey: ObjectIdentifier(pane)),
+           let parent = frame.superview as? HarfSplitView {
+            parent.detach(frame)
+            if parent !== split, let survivor = parent.arrangedSubviews.first,
+               let index = split.arrangedSubviews.firstIndex(of: parent) {
+                survivor.frame = parent.frame
+                parent.detach(survivor)
+                split.detach(parent)
+                split.insertArrangedSubview(survivor, at: index)
+            } else if let branch = split.arrangedSubviews.first as? HarfSplitView,
+                      split.arrangedSubviews.count == 1 {
+                split.isVertical = branch.isVertical
+                let children = branch.arrangedSubviews
+                split.detach(branch)
+                for child in children {
+                    branch.detach(child)
+                    split.addArrangedSubview(child)
+                }
+                split.balance()
+            }
         }
         if lastFocusedPane === pane { lastFocusedPane = panes.first }
         updatePaneHeaders()
@@ -104,6 +178,6 @@ final class TerminalTab {
     func close() {
         activity.setHidden(false)
         for pane in panes { remove(pane) }
-        split.removeFromSuperview()
+        view.removeFromSuperview()
     }
 }

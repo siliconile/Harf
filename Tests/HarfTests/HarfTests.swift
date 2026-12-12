@@ -178,9 +178,13 @@ struct HarfTests {
     @Test func tabsAndSplitKeepTheirOwnPTYAndFocus() async throws {
         let app = NSApplication.shared
         let previousMenu = app.mainMenu
+        var closeWarnings: [String] = []
         let delegate = HarfAppDelegate(environment: [
             "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
-        ])
+        ], runCloseAlert: { alert in
+            closeWarnings.append(alert.messageText)
+            return .alertFirstButtonReturn
+        })
         defer {
             delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
             app.windows.first(where: { $0.title == "Harf" })?.orderOut(nil)
@@ -194,8 +198,14 @@ struct HarfTests {
         #expect(width > 50)
         #expect(firstPane.process.running)
 
+        let directory = "/private/tmp"
+        firstPane.send(data: Array("cd /private/tmp\r".utf8)[...])
+        try await waitUntil { TerminalSessionTitle.workingDirectory(shellPID: firstPane.process.shellPid) == directory }
+
         delegate.addTab(nil)
         let second = try #require(delegate.selectedTab)
+        let secondPane = try #require(second.panes.first)
+        try await waitUntil { TerminalSessionTitle.workingDirectory(shellPID: secondPane.process.shellPid) == directory }
         #expect(second !== first)
         #expect(first.split.window == nil)
         #expect(firstPane.process.running)
@@ -218,6 +228,37 @@ struct HarfTests {
             #expect(firstPane.terminalStateSnapshot().dimensions.cols < width)
             #expect(newPane.terminalStateSnapshot().dimensions.cols > 20)
             #expect(window.firstResponder === newPane)
+
+            try await waitUntil { TerminalSessionTitle.workingDirectory(shellPID: childPID) == directory }
+            let splitWidths = first.split.arrangedSubviews.map { $0.frame.width }
+            try performMenuItem("Terminal", "Zoom Pane")
+            #expect(first.isZoomed)
+            #expect(firstPane.isHiddenOrHasHiddenAncestor)
+            #expect(newPane.terminalStateSnapshot().dimensions.cols >= width)
+            #expect(window.firstResponder === newPane)
+
+            let zoomShortcut = try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36
+            ))
+            #expect(window.performKeyEquivalent(with: zoomShortcut))
+            #expect(!first.isZoomed)
+            #expect(first.split.arrangedSubviews.map { $0.frame.width } == splitWidths)
+            #expect(newPane.process.shellPid == childPID)
+
+            newPane.send(data: Array("sleep 20\r".utf8)[...])
+            try await waitUntil { TerminalSessionTitle.hasRunningCommand(shellPID: childPID) }
+            try performMenuItem("File", "Close Pane or Tab")
+            #expect(closeWarnings == ["A command is still running"])
+            #expect(first.panes.count == 2)
+            #expect(newPane.process.running)
+            newPane.send(data: [3][...])
+            try await waitUntil { !TerminalSessionTitle.hasRunningCommand(shellPID: childPID) }
+            newPane.send(data: Array("sleep 20 &\r".utf8)[...])
+            try await waitUntil { TerminalSessionTitle.hasRunningCommand(shellPID: childPID) }
+            newPane.send(data: Array("kill $!\r".utf8)[...])
+            try await waitUntil { !TerminalSessionTitle.hasRunningCommand(shellPID: childPID) }
 
             newPane.feed(text: "\r\nاختبار Harf للبحث\r\n")
             try performMenuItem("Edit", "Find…")
@@ -268,7 +309,22 @@ struct HarfTests {
         let second = try #require(delegate.selectedTab)
         #expect(second !== first)
         #expect(!plus.isHiddenOrHasHiddenAncestor)
-        plus.performClick(nil)
+        let firstTab = try #require(buttons(in: content).first { button in
+            button.tag == first.number && button.accessibilityLabel()?.hasPrefix("Close ") == false
+        })
+        let secondTab = try #require(buttons(in: content).first { button in
+            button.tag == second.number && button.accessibilityLabel()?.hasPrefix("Close ") == false
+        })
+        try click(firstTab.convert(NSPoint(x: firstTab.bounds.midX, y: firstTab.bounds.midY), to: nil), in: window)
+        #expect(delegate.selectedTab === first)
+        try click(secondTab.convert(NSPoint(x: secondTab.bounds.midX, y: secondTab.bounds.midY), to: nil), in: window)
+        #expect(delegate.selectedTab === second)
+        try click(secondTab.convert(NSPoint(x: secondTab.bounds.midX, y: secondTab.bounds.midY), to: nil),
+                  in: window, count: 2)
+        #expect(delegate.tabs.count == 2)
+        try click(content.convert(NSPoint(x: content.bounds.midX, y: content.bounds.maxY - 18), to: nil),
+                  in: window, count: 2)
+        #expect(delegate.tabs.count == 3)
         let third = try #require(delegate.selectedTab)
         try performCommandNumber(1, in: window)
         #expect(delegate.selectedTab === first)
@@ -291,8 +347,16 @@ struct HarfTests {
         let terminalMenu = try #require(NSApp.mainMenu?.items.compactMap(\.submenu).first { $0.title == "Terminal" })
         #expect(!terminalMenu.items.contains { $0.title == "Split Right" || $0.title == "Split Below" })
         try performSplitShortcut(in: window, below: true)
-        #expect(!second.split.isVertical)
-        #expect(second.panes.map { $0.process.shellPid } == pids)
+        #expect(second.split.isVertical)
+        #expect(second.panes.count == 3)
+        #expect(Array(second.panes.prefix(2)).map { $0.process.shellPid } == pids)
+        let rightBranch = try #require(second.split.arrangedSubviews.last as? HarfSplitView)
+        #expect(!rightBranch.isVertical)
+        #expect(rightBranch.arrangedSubviews.count == 2)
+        let newest = try #require(second.panes.last)
+        #expect(window.firstResponder === newest)
+        try performMenuItem("Terminal", "Focus Next Pane")
+        #expect(window.firstResponder === secondPane)
         #expect(second.panes.allSatisfy { $0.terminalStateSnapshot().dimensions.rows > 5 })
 
         let closeFirst = try #require(buttons(in: content).first {
@@ -324,6 +388,14 @@ struct HarfTests {
         }
         let close = try #require(context.item(withTitle: "Close Pane"))
         #expect(NSApp.sendAction(try #require(close.action), to: close.target, from: close))
+        #expect(second.panes.count == 2)
+        #expect(!second.split.isVertical)
+        #expect(second.split.arrangedSubviews.allSatisfy { $0 is HarfPaneFrame })
+        #expect(second.panes.last === last)
+        #expect(second.panes.first?.process.shellPid == pids.last)
+        #expect(window.firstResponder === second.panes.first)
+        try performMenuItem("File", "Close Pane or Tab")
+        #expect(second.panes.count == 1)
         #expect(second.panes.first === last)
         #expect(window.firstResponder === last)
     }
@@ -411,6 +483,17 @@ struct HarfTests {
             charactersIgnoringModifiers: String(number), isARepeat: false, keyCode: 17 + UInt16(number)
         ))
         #expect(NSApp.mainMenu?.performKeyEquivalent(with: event) == true)
+    }
+
+    private func click(_ point: NSPoint, in window: NSWindow, count: Int = 1) throws {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try #require(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+                clickCount: count, pressure: type == .leftMouseDown ? 1 : 0
+            ))
+            window.sendEvent(event)
+        }
     }
 
     private func performSplitShortcut(in window: NSWindow, below: Bool) throws {

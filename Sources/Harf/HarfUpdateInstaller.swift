@@ -1,4 +1,3 @@
-import AppKit
 import CryptoKit
 import Foundation
 import MachO
@@ -69,7 +68,6 @@ enum HarfUpdateInstaller {
             try? FileManager.default.removeItem(at: stagedApp.deletingLastPathComponent())
             throw Failure.launch
         }
-        NSApp.terminate(nil)
     }
 
     private nonisolated static func prepare(_ release: HarfUpdater.Release, in parent: URL) async throws -> URL {

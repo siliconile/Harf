@@ -28,6 +28,7 @@ final class HarfUpdater {
     private(set) var available: Release?
     private(set) var isChecking = false
     private(set) var isInstalling = false
+    private(set) var isRelaunching = false
     var onStateChange: (() -> Void)?
 
     private var timer: Timer?
@@ -114,6 +115,8 @@ final class HarfUpdater {
         onStateChange?()
         do {
             try await HarfUpdateInstaller.install(release)
+            isRelaunching = true
+            NSApp.terminate(nil)
         } catch {
             isInstalling = false
             onStateChange?()

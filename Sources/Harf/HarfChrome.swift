@@ -37,10 +37,24 @@ func chromeButton(_ symbol: String, label: String,
 
 @MainActor
 final class HarfWindow: NSWindow {
+    weak var tabStrip: HarfTabStrip?
     var onSplitShortcut: ((Bool) -> Bool)?
+    var onZoomShortcut: (() -> Bool)?
+
+    override func sendEvent(_ event: NSEvent) {
+        // The full-size content view extends behind the native title bar.
+        // Deliver strip clicks before AppKit can treat them as title-bar drags.
+        if (event.type == .leftMouseDown || event.type == .leftMouseUp),
+           tabStrip?.handleMouseEvent(event) == true { return }
+        super.sendEvent(event)
+    }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if event.type == .keyDown, modifiers == [.command, .shift],
+           event.charactersIgnoringModifiers == "\r", onZoomShortcut?() == true {
+            return true
+        }
         if event.type == .keyDown, event.charactersIgnoringModifiers?.lowercased() == "d",
            modifiers == .command || modifiers == [.command, .shift],
            onSplitShortcut?(!modifiers.contains(.shift)) == true {
@@ -48,6 +62,66 @@ final class HarfWindow: NSWindow {
         }
         return super.performKeyEquivalent(with: event)
     }
+}
+
+@MainActor
+final class HarfTabStrip: NSView {
+    static let windowControlsWidth: CGFloat = 82
+    var onNewTab: (() -> Void)?
+    weak var tabScroll: NSScrollView?
+    var titleButtons: [NSButton] = []
+
+    private weak var pressedButton: NSButton?
+
+    func handleMouseEvent(_ event: NSEvent) -> Bool {
+        switch event.type {
+        case .leftMouseDown:
+            guard let window, let hit = hitView(at: event.locationInWindow) else { return false }
+            if hit is NSScroller { return false }
+            if let button = hit as? NSButton {
+                if button.isEnabled {
+                    pressedButton = button
+                    button.highlight(true)
+                }
+            } else if event.clickCount == 2 {
+                onNewTab?()
+            } else if event.clickCount == 1 {
+                window.performDrag(with: event)
+            }
+            return true
+        case .leftMouseUp:
+            guard let button = pressedButton else { return false }
+            pressedButton = nil
+            button.highlight(false)
+            if hitView(at: event.locationInWindow) === button {
+                button.performClick(nil)
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func hitView(at location: NSPoint) -> NSView? {
+        let point = convert(location, from: nil)
+        guard bounds.contains(point), point.x >= Self.windowControlsWidth else { return nil }
+
+        func contains(_ view: NSView) -> Bool {
+            !view.isHiddenOrHasHiddenAncestor && view.bounds.contains(view.convert(location, from: nil))
+        }
+        if let button = titleButtons.first(where: contains) { return button }
+        if let scroll = tabScroll, contains(scroll) {
+            if let scroller = scroll.horizontalScroller, scroller.alphaValue > 0, contains(scroller) {
+                return scroller
+            }
+            if contains(scroll.contentView), let tabs = scroll.documentView as? NSStackView,
+               let chip = tabs.arrangedSubviews.first(where: contains) as? HarfTabChip {
+                return contains(chip.closeButton) ? chip.closeButton : chip.selectButton
+            }
+        }
+        return self
+    }
+
 }
 
 @MainActor
@@ -61,7 +135,6 @@ final class HarfTabChip: NSView {
         closeButton = chromeButton("xmark", label: "Close Tab", target: target, action: close)
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 7
         selectButton.isBordered = false
         selectButton.lineBreakMode = .byTruncatingMiddle
         labelWidth = selectButton.widthAnchor.constraint(equalToConstant: 75)
@@ -87,16 +160,20 @@ final class HarfTabChip: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func update(title: String, selected: Bool, unread: Bool) {
+    func update(title: String, position: Int, selected: Bool, unread: Bool) {
         selectButton.contentTintColor = HarfPalette.text
         closeButton.contentTintColor = HarfPalette.muted
         layer?.backgroundColor = (selected ? HarfPalette.raised : HarfPalette.chrome).cgColor
         layer?.borderColor = (selected ? HarfPalette.stroke : NSColor.clear).cgColor
         layer?.borderWidth = selected ? 1 : 0
-        let label = NSMutableAttributedString(string: "●  ", attributes: [
-            .foregroundColor: unread ? HarfPalette.accent : NSColor.clear,
-            .font: NSFont.systemFont(ofSize: 9)
+        let label = NSMutableAttributedString(string: "\(position)   ", attributes: [
+            .foregroundColor: HarfPalette.muted,
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
         ])
+        label.append(NSAttributedString(string: "●  ", attributes: [
+            .foregroundColor: unread ? HarfPalette.accent : NSColor.clear,
+            .font: NSFont.systemFont(ofSize: 8)
+        ]))
         label.append(NSAttributedString(string: title, attributes: [
             .foregroundColor: selected ? HarfPalette.text : HarfPalette.muted,
             .font: NSFont.systemFont(ofSize: 12, weight: selected ? .semibold : .medium)
@@ -115,6 +192,19 @@ final class HarfTabChip: NSView {
 @MainActor
 final class HarfSplitView: NSSplitView {
     override var dividerColor: NSColor { HarfPalette.stroke }
+
+    func detach(_ view: NSView) {
+        removeArrangedSubview(view)
+        view.removeFromSuperview()
+    }
+
+    func balance() {
+        adjustSubviews()
+        let length = isVertical ? bounds.width : bounds.height
+        if arrangedSubviews.count == 2, length > dividerThickness {
+            setPosition((length - dividerThickness) / 2, ofDividerAt: 0)
+        }
+    }
 }
 
 @MainActor

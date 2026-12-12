@@ -1,12 +1,12 @@
 # Harf
 
-Harf is Siliconile’s native macOS terminal experiment for Arabic and mixed-direction work in Codex, Claude Code, and OpenCode. It runs local login shells in one AppKit window, with tabs and up to two panes per tab.
+Harf is Siliconile’s native macOS terminal experiment for Arabic and mixed-direction work in Codex, Claude Code, and OpenCode. It runs local login shells in one AppKit window, with tabs and up to three panes per tab.
 
 > Harf is an early-stage prototype. Arabic shaping and terminal behavior are under active development; compatibility with every interactive CLI is not guaranteed yet.
 
 ## Download
 
-[Download Harf 0.5.1 for Apple silicon](https://github.com/siliconile/Harf/releases/download/v0.5.1/Harf-0.5.1-macOS-arm64.zip). Requires macOS 14 or later. Harf is ad-hoc signed and has not been notarized by Apple.
+[Download Harf 0.5.2 for Apple silicon](https://github.com/siliconile/Harf/releases/download/v0.5.2/Harf-0.5.2-macOS-arm64.zip). Requires macOS 14 or later. Harf is ad-hoc signed and has not been notarized by Apple.
 
 <p align="center">
   <img src="Assets/harf-preview.gif" width="720" alt="Harf terminal showing Arabic text and side-by-side panes">
@@ -64,23 +64,24 @@ Harf checks GitHub Releases shortly after launch and once a day. Open **Harf →
 | Select tab by position | ⌘1–⌘9 |
 | Next / previous tab | ⌃Tab / ⌃⇧Tab |
 | Split right / down | ⌘D / ⌘⇧D |
-| Focus the other pane | ⌘⌥→ |
+| Focus the next pane | ⌘⌥→ |
+| Zoom the focused pane / restore the split | ⌘⇧Return |
 | Close focused pane, or its tab if it is the only pane | ⌘W |
 | Close the whole tab | ⌘⇧W |
 | Find in the focused pane | ⌘F |
 | Next / previous match | ⌘G / ⌘⇧G |
 
-The tab strip is hidden when only one tab is open. Use ⌘T or **New Tab** in the context menu to show it. Click **+** to open another tab and **×** to close one. Tabs show the focused pane’s foreground command name while it runs and the current directory otherwise. Hover over a tab to see its full title and numbered shortcut. Right-click the tab to rename it. The blue dot marks unread output, including on tabs that are off-screen in the scrollable strip.
+The tab strip shares the title bar and is hidden when only one tab is open. Use ⌘T or **New Tab** in the context menu to show it. Click **+** or double-click empty space in the title bar to open a tab. Click **×** to close one. Tabs show the focused pane’s foreground command name while it runs and the current directory otherwise. Hover over a tab to see its full title and numbered shortcut. Right-click the tab to rename it. The blue dot marks unread output, including on tabs that are off-screen in the scrollable strip.
 
-Use ⌘D for side-by-side panes and ⌘⇧D for stacked panes. The terminal context menu offers both actions. With two panes open, choose the other orientation to rearrange them while keeping both shells. Each pane header has its own **×**, and the focused pane title uses the blue accent.
+Use ⌘D to split the focused pane to the right and ⌘⇧D to split it below. The terminal context menu offers both actions. For a tall pane on the left and two stacked on the right, press ⌘D then ⌘⇧D. Drag the dividers to resize the panes. Closing a pane expands its neighbor. Each pane header has its own **×**, and the focused pane title uses the blue accent. New tabs and splits start in the focused shell's working directory. Press ⌘⇧Return to zoom the focused pane and press it again to restore the split. Harf asks before closing a session with a running job.
 
-Right-click a pane for Copy, Paste, Find, split, and close actions. In terminal apps that handle mouse events, Option–right-click opens Harf’s menu. Drag files from Finder into a running pane to paste escaped absolute paths. The drop outline shows which pane will receive them. Hold ⌘ and click a web link, or select a visible HTTPS or HTTP URL and choose **Open Selected Link**.
+Right-click a pane for Copy, Paste, Find, split, and close actions. In terminal apps that handle mouse events, Option–right-click opens Harf’s menu. Drag files from Finder into a running pane to paste escaped absolute paths. The drop outline shows which pane will receive them. Drop a folder on Harf’s Dock icon to start a shell in that folder, or drop a file to start in its parent folder. Hold ⌘ and click a web link, or select a visible HTTPS or HTTP URL and choose **Open Selected Link**.
 
-The search button opens Find in the focused pane. Escape closes the search field. Open **⋯** for **Background Notifications** and the experimental **Metal Renderer**. Notifications use macOS permission and cover background terminal bells and OSC 9 or 777 messages. Metal applies to the current app session. New launches use Core Graphics.
+The search button opens Find in the focused pane. Escape closes the search field. Open the **gear** menu for **Background Notifications** and the experimental **Metal Renderer**. Notifications use macOS permission and cover background terminal bells and OSC 9 or 777 messages. Metal applies to the current app session. New launches use Core Graphics.
 
 ## Color schemes
 
-Open **Harf → Color Schemes…** with `⌘,` or choose **Color Schemes…** from **⋯**. Apprentice is the default terminal palette. Built-in choices include Deus, Dracula, Everforest Dark, Iceberg Dark, Jellybeans, and Harf Classic. Edit a swatch to create a **Custom** scheme. You can change text, background, cursor, selection and all 16 ANSI colors. **Apply** saves your choice and updates open terminals and future sessions. Select **Apprentice** again to restore the default.
+Open **Harf → Color Schemes…** with `⌘,` or choose **Color Schemes…** from the **gear** menu. Apprentice is the default terminal palette. Built-in choices include Deus, Dracula, Everforest Dark, Iceberg Dark, Jellybeans, and Harf Classic. Edit a swatch to create a **Custom** scheme. You can change text, background, cursor, selection and all 16 ANSI colors. **Apply** saves your choice and updates open terminals and future sessions. Select **Apprentice** again to restore the default.
 
 [Apprentice Default palette source](https://terminalcolors.com/themes/apprentice/default/)
 
