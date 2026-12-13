@@ -15,7 +15,7 @@ struct Harf {
 
 @MainActor
 func makeTerminal(frame: NSRect, scheme: TerminalColorScheme = .apprentice) -> HarfTerminalView {
-    let options = TerminalOptions(cursorStyle: .steadyBlock, scrollback: 2_000)
+    let options = TerminalOptions(cursorStyle: .steadyBlock, scrollback: 2_000, maximumOscBytes: 8 * 1024 * 1024)
     let view = HarfTerminalView(
         frame: frame,
         font: .monospacedSystemFont(ofSize: 14, weight: .regular),

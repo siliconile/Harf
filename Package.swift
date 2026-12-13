@@ -9,7 +9,12 @@ let package = Package(
         .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", exact: "1.99.6", traits: [])
     ],
     targets: [
-        .executableTarget(name: "Harf", dependencies: ["SwiftTerm"]),
+        .executableTarget(
+            name: "Harf", dependencies: ["SwiftTerm"], path: ".",
+            exclude: ["Tests", "Assets", "Scripts/build-app.sh", "Scripts/demo.sh", "Info.plist",
+                      "README.md", "CONTRIBUTING.md", "FEASIBILITY.md", "LICENSE"],
+            sources: ["Sources/Harf"], resources: [.copy("Scripts/ShellIntegration")]
+        ),
         .testTarget(name: "HarfTests", dependencies: ["Harf", "SwiftTerm"])
     ]
 )

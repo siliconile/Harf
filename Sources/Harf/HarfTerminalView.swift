@@ -2,18 +2,116 @@ import AppKit
 import SwiftTerm
 
 final class HarfTerminalView: LocalProcessTerminalView {
+    private(set) var command = ShellCommand.unavailable
+    let marks = CommandMarks()
+    private var observation: TerminalOscObservation?
+    var onCommandChange: ((ShellCommand?) -> Void)?
+    private var navigatedPrompt: Int?
+    var idleTitle: String?
+    private(set) var titleGeneration = 0
+
+    let monitor = ShellCommandMonitor()
+
+    var canInsertHistory: Bool {
+        process.running && command.atPrompt && canBrowseCommands &&
+            !TerminalSessionTitle.hasRunningCommand(shellPID: process.shellPid)
+    }
+
+    private func observeCommands() {
+        marks.terminal = self
+        observation = observeOscEvents(codes: [133]) { [weak self, monitor] event in
+            guard monitor.record(event) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.observation != nil else { return }
+                let update = monitor.take()
+                self.marks.receive(update.marks)
+                self.command = update.command
+                self.navigatedPrompt = nil
+                self.idleTitle = nil
+                self.titleGeneration &+= 1
+                self.onCommandChange?(update.longCompletion)
+            }
+        }
+    }
+
+    func stopObservingCommands() {
+        monitor.clearHistory(enabled: false)
+        marks.reset()
+        observation = nil
+        onCommandChange = nil
+        command = .unavailable
+        idleTitle = nil
+        titleGeneration &+= 1
+    }
+
     var onFocus: (() -> Void)?
     var addWorkspaceMenuItems: ((NSMenu) -> Void)?
     private var suppressRightMouseUp = false
 
     override init(frame: NSRect, font: NSFont? = nil, options: TerminalOptions) {
         super.init(frame: frame, font: font, options: options)
+        terminalDelegate = HarfTerminalDelegate.shared
         registerForDraggedTypes([.fileURL])
+        observeCommands()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+        terminalDelegate = HarfTerminalDelegate.shared
         registerForDraggedTypes([.fileURL])
+        observeCommands()
+    }
+
+    var canBrowseCommands: Bool {
+        terminalInputStateSnapshot()?.isAlternateBuffer == false && command != .unavailable
+    }
+
+    // SwiftTerm searches from the viewport top. Multiple recent commands can
+    // share the last viewport, where scrollTo clamps to the same top row.
+    @discardableResult
+    func navigateCommand(previous: Bool) -> Bool {
+        guard canBrowseCommands else { return false }
+        let snapshot = terminalStateSnapshot()
+        let top = snapshot.viewportRow
+        let end = top + snapshot.dimensions.rows
+        let current = navigatedPrompt.flatMap { (top..<end).contains($0) ? $0 : nil }
+        let atBottom = scrollPosition == 1 || scrollThumbsize >= 1
+        let target: Int?
+        if previous {
+            let limit = current ?? (atBottom ? end : top)
+            target = (top..<limit).reversed().first { semanticCommandOutputRows(forPromptAt: $0) != nil }
+                ?? previousSemanticPromptRow()
+        } else if let current, atBottom {
+            target = ((current + 1)..<end).first { semanticCommandOutputRows(forPromptAt: $0) != nil }
+        } else {
+            target = atBottom ? nil : nextSemanticPromptRow()
+        }
+        guard let target else {
+            if !previous, navigatedPrompt != nil {
+                navigatedPrompt = nil
+                selectNone()
+                scroll(toPosition: 1)
+                return true
+            }
+            return false
+        }
+        scrollTo(row: target)
+        navigatedPrompt = target
+        if !selectSemanticCommandOutput(forPromptAt: target) { selectNone() }
+        return true
+    }
+
+    @discardableResult
+    func copyLatestOutput(to pasteboard: NSPasteboard = .general) -> Bool {
+        copyOutput(at: nil, to: pasteboard)
+    }
+
+    @discardableResult
+    func copyOutput(at prompt: Int?, to pasteboard: NSPasteboard) -> Bool {
+        guard selectSemanticCommandOutput(forPromptAt: prompt), let text = getSelection(), !text.isEmpty else { return false }
+        navigatedPrompt = nil
+        pasteboard.clearContents()
+        return pasteboard.setString(text, forType: .string)
     }
 
     func runFindAction(_ action: NSTextFinder.Action) {
@@ -23,6 +121,7 @@ final class HarfTerminalView: LocalProcessTerminalView {
     }
 
     func closeSession() {
+        stopObservingCommands()
         setProcessOutputHandler(nil)
         processDelegate = nil
         runFindAction(.hideFindInterface)
@@ -36,11 +135,12 @@ final class HarfTerminalView: LocalProcessTerminalView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.closeUIWhenIdle() }
     }
 
-    private func focusFromPointer() {
+    func focusFromPointer() {
         if window?.makeFirstResponder(self) == true { onFocus?() }
     }
 
     override func mouseDown(with event: NSEvent) {
+        navigatedPrompt = nil
         focusFromPointer()
         super.mouseDown(with: event)
     }
@@ -134,4 +234,39 @@ func escapedFilePaths(_ urls: [URL]) -> String? {
         paths.append("'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'")
     }
     return paths.joined(separator: " ")
+}
+
+// LocalProcessTerminalView's clipboard methods are not overridable. Keep
+// explicit AppKit copy/paste separate from terminal-originated OSC 52 requests.
+@MainActor
+private final class HarfTerminalDelegate: TerminalViewDelegate {
+    static let shared = HarfTerminalDelegate()
+
+    func clipboardRead(source: TerminalView) -> Data? { nil }
+    func clipboardCopy(source: TerminalView, content: Data) {}
+
+    func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        (source as? HarfTerminalView)?.send(source: source, data: data)
+    }
+
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+        (source as? HarfTerminalView)?.sizeChanged(source: source, newCols: newCols, newRows: newRows)
+    }
+
+    func notification(source: TerminalView, title: String, body: String) {
+        (source as? HarfTerminalView)?.notification(source: source, title: title, body: body)
+    }
+
+    func bell(source: TerminalView, style: BellStyle) {
+        (source as? HarfTerminalView)?.bell(source: source, style: style)
+    }
+
+    func setTerminalTitle(source: TerminalView, title: String) {}
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    func scrolled(source: TerminalView, position: Double) {
+        (source as? HarfTerminalView)?.marks.refresh()
+    }
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {
+        (source as? HarfTerminalView)?.marks.refresh()
+    }
 }

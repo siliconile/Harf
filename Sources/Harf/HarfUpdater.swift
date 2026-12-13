@@ -29,6 +29,7 @@ final class HarfUpdater {
     private(set) var isChecking = false
     private(set) var isInstalling = false
     private(set) var isRelaunching = false
+    var confirmRelaunch: (() -> Bool)?
     var onStateChange: (() -> Void)?
 
     private var timer: Timer?
@@ -55,6 +56,7 @@ final class HarfUpdater {
         let timer = Timer(timeInterval: 24 * 60 * 60, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in await self?.check(userInitiated: false) }
         }
+        timer.tolerance = 15 * 60
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -82,23 +84,12 @@ final class HarfUpdater {
             request.timeoutInterval = 15
             let (data, response) = try await URLSession.shared.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-            let latest = try JSONDecoder().decode(LatestRelease.self, from: data)
-            let version = latest.tag_name.hasPrefix("v") ? String(latest.tag_name.dropFirst()) : latest.tag_name
-            guard Self.isNewer(version, than: Self.currentVersion) else {
+            guard let release = try Self.parseRelease(data, current: Self.currentVersion) else {
                 available = nil
                 if userInitiated { showMessage("Harf is up to date", "You have the latest version, \(Self.currentVersion).") }
                 return
             }
 
-            let assetName = "Harf-\(version)-macOS-arm64.zip"
-            guard let asset = latest.assets.first(where: { $0.name == assetName }),
-                  let digest = asset.digest, digest.hasPrefix("sha256:"),
-                  digest.dropFirst("sha256:".count).count == 64 else {
-                throw UpdateFailure.missingVerifiedArchive
-            }
-            let release = Release(version: version, page: latest.html_url,
-                                  archive: asset.browser_download_url,
-                                  sha256: String(digest.dropFirst("sha256:".count)).lowercased())
             available = release
             if userInitiated {
                 onStateChange?()
@@ -109,12 +100,39 @@ final class HarfUpdater {
         }
     }
 
+    static func parseRelease(_ data: Data, current: String) throws -> Release? {
+        let latest = try JSONDecoder().decode(LatestRelease.self, from: data)
+        let version = latest.tag_name.hasPrefix("v") ? String(latest.tag_name.dropFirst()) : latest.tag_name
+        guard version.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({
+            !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } && Int($0) != nil
+        }) else { throw UpdateFailure.missingVerifiedArchive }
+        guard isNewer(version, than: current) else { return nil }
+
+        let assetName = "Harf-\(version)-macOS-arm64.zip"
+        guard let asset = latest.assets.first(where: { $0.name == assetName }),
+              asset.browser_download_url.absoluteString == "https://github.com/\(repository)/releases/download/\(latest.tag_name)/\(assetName)",
+              latest.html_url.absoluteString == "https://github.com/\(repository)/releases/tag/\(latest.tag_name)",
+              let digest = asset.digest, digest.hasPrefix("sha256:"),
+              digest.dropFirst(7).utf8.count == 64, digest.dropFirst(7).allSatisfy(\.isHexDigit) else {
+            throw UpdateFailure.missingVerifiedArchive
+        }
+        return Release(version: version, page: latest.html_url,
+                       archive: asset.browser_download_url,
+                       sha256: String(digest.dropFirst("sha256:".count)).lowercased())
+    }
+
     func install(_ release: Release) async {
         guard !isInstalling else { return }
         isInstalling = true
         onStateChange?()
         do {
-            try await HarfUpdateInstaller.install(release)
+            guard try await HarfUpdateInstaller.install(release, confirmRelaunch: {
+                self.confirmRelaunch?() == true
+            }) else {
+                isInstalling = false
+                onStateChange?()
+                return
+            }
             isRelaunching = true
             NSApp.terminate(nil)
         } catch {
@@ -126,7 +144,8 @@ final class HarfUpdater {
 
     nonisolated static func isNewer(_ lhs: String, than rhs: String) -> Bool {
         func numbers(_ version: String) -> [Int] {
-            version.split(separator: "-").first.map { $0.split(separator: ".").map { Int($0) ?? 0 } } ?? []
+            let digits = version.hasPrefix("v") ? version.dropFirst() : version[...]
+            return digits.split(separator: "-").first.map { $0.split(separator: ".").map { Int($0) ?? 0 } } ?? []
         }
         let left = numbers(lhs), right = numbers(rhs)
         for index in 0..<max(left.count, right.count) {
@@ -161,7 +180,7 @@ final class HarfUpdater {
     private enum UpdateFailure: LocalizedError {
         case missingVerifiedArchive
         var errorDescription: String? {
-            "This GitHub release has no arm64 app archive with a SHA-256 digest. Download the release manually instead."
+            "Harf couldn’t verify the release version, GitHub URLs or arm64 archive digest. Check the official release page."
         }
     }
 }

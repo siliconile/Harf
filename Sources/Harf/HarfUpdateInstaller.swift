@@ -22,58 +22,68 @@ enum HarfUpdateInstaller {
     }
 
     @MainActor
-    static func install(_ release: HarfUpdater.Release) async throws {
+    static func install(_ release: HarfUpdater.Release, confirmRelaunch: () -> Bool) async throws -> Bool {
         let target = Bundle.main.bundleURL.resolvingSymlinksInPath()
         let parent = target.deletingLastPathComponent()
         guard target.pathExtension == "app",
               FileManager.default.isWritableFile(atPath: target.path),
               FileManager.default.isWritableFile(atPath: parent.path) else { throw Failure.notWritable }
 
-        let stagedApp = try await Task.detached(priority: .utility) {
+        let (work, stagedApp) = try await Task.detached(priority: .utility) {
             try await prepare(release, in: parent)
         }.value
+
+        guard confirmRelaunch() else {
+            try? FileManager.default.removeItem(at: work)
+            return false
+        }
 
         let logDirectory = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Logs/Harf", isDirectory: true)
         try? FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
         let logPath = logDirectory.appendingPathComponent("update.log").path
         let script = #"""
-        exec >>"$4" 2>&1
-        date
+        PATH=/usr/bin:/bin
+        export PATH
+        if [ -w "$(dirname "$5")" ] && [ ! -L "$5" ]; then
+          exec >>"$5" 2>&1
+          date
+        fi
         while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
-        work="$(dirname "$2")"
+        work="$4"
         old="$work/Previous.app"
-        if mv "$3" "$old" && mv "$2" "$3"; then
-          rm -rf "$old"
-        elif [ -d "$old" ] && [ ! -e "$3" ]; then
-          if mv "$old" "$3"; then rm -rf "$work"; fi
+        [ -d "$3" ] && [ ! -L "$3" ] && [ ! -e "$old" ] || exit 1
+        mv "$3" "$old" || exit 1
+        if ! mv "$2" "$3"; then
+          if [ ! -e "$3" ] && mv "$old" "$3"; then rm -rf "$work"; fi
           exit 1
-        else
-          rm -rf "$work"
+        fi
+        if ! open "$3"; then
+          if mv "$3" "$2" && mv "$old" "$3"; then open "$3"; fi
           exit 1
         fi
         rm -rf "$work"
-        open "$3"
         """#
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", script, "harf-update", "\(ProcessInfo.processInfo.processIdentifier)",
-                             stagedApp.path, target.path, logPath]
+                             stagedApp.path, target.path, work.path, logPath]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
+            return true
         } catch {
-            try? FileManager.default.removeItem(at: stagedApp.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: work)
             throw Failure.launch
         }
     }
 
-    private nonisolated static func prepare(_ release: HarfUpdater.Release, in parent: URL) async throws -> URL {
+    private nonisolated static func prepare(_ release: HarfUpdater.Release, in parent: URL) async throws -> (work: URL, app: URL) {
         let work = parent
             .appendingPathComponent(".HarfUpdate-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
 
         var prepared = false
         defer { if !prepared { try? FileManager.default.removeItem(at: work) } }
@@ -86,17 +96,17 @@ enum HarfUpdateInstaller {
         }
         let archive = work.appendingPathComponent("Harf.zip")
         try FileManager.default.moveItem(at: download, to: archive)
-        let digest = SHA256.hash(data: try Data(contentsOf: archive, options: .mappedIfSafe))
-            .map { String(format: "%02x", $0) }.joined()
-        guard digest == release.sha256 else {
+        guard try sha256(of: archive) == release.sha256 else {
             throw Failure.checksum
         }
 
-        guard run("/usr/bin/ditto", ["-x", "-k", archive.path, work.path]) else {
+        let payload = work.appendingPathComponent("Payload", isDirectory: true)
+        guard run("/usr/bin/ditto", ["-x", "-k", archive.path, payload.path]) else {
             throw Failure.invalidBundle
         }
-        let app = work.appendingPathComponent("Harf.app", isDirectory: true)
-        guard let bundle = Bundle(url: app),
+        let app = payload.appendingPathComponent("Harf.app", isDirectory: true)
+        guard app.resolvingSymlinksInPath().path == app.path,
+              let bundle = Bundle(url: app),
               bundle.bundleIdentifier == Bundle.main.bundleIdentifier,
               (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) == release.version,
               bundle.executableArchitectures?.contains(NSNumber(value: CPU_TYPE_ARM64)) == true,
@@ -104,7 +114,18 @@ enum HarfUpdateInstaller {
             throw Failure.invalidBundle
         }
         prepared = true
-        return app
+        return (work, app)
+    }
+
+    static func sha256(of archive: URL) throws -> String {
+        let file = try FileHandle(forReadingFrom: archive)
+        defer { try? file.close() }
+        var hash = SHA256()
+        while let chunk = try file.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+            hash.update(data: chunk)
+        }
+        return hash.finalize()
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     @discardableResult

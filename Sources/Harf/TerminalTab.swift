@@ -51,6 +51,7 @@ final class TerminalTab {
         let parent: HarfSplitView
         let placeholder: NSView
         let originalMask: NSView.AutoresizingMask
+        let translatesMask: Bool
     }
 
     private var zoom: Zoom?
@@ -69,9 +70,11 @@ final class TerminalTab {
         guard panes.count > 1, zoom == nil, let frame = frames[ObjectIdentifier(pane)],
               let parent = frame.superview as? HarfSplitView else { return }
         let placeholder = NSView(frame: frame.frame)
-        zoom = Zoom(frame: frame, parent: parent, placeholder: placeholder, originalMask: frame.autoresizingMask)
+        zoom = Zoom(frame: frame, parent: parent, placeholder: placeholder, originalMask: frame.autoresizingMask,
+                    translatesMask: frame.translatesAutoresizingMaskIntoConstraints)
         replace(frame, with: placeholder, in: parent)
         split.isHidden = true
+        frame.translatesAutoresizingMaskIntoConstraints = true
         frame.frame = view.bounds
         frame.autoresizingMask = [.width, .height]
         view.addSubview(frame)
@@ -82,6 +85,7 @@ final class TerminalTab {
         guard let zoom else { return }
         self.zoom = nil
         zoom.frame.removeFromSuperview()
+        zoom.frame.translatesAutoresizingMaskIntoConstraints = zoom.translatesMask
         zoom.frame.autoresizingMask = zoom.originalMask
         replace(zoom.placeholder, with: zoom.frame, in: zoom.parent)
         split.isHidden = false

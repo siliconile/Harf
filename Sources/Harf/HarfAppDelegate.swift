@@ -11,7 +11,8 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private let titleDivider = NSView()
     private var newTabButton: NSButton?
     private var tabViewportWidth: NSLayoutConstraint?
-    private let singleTabTitle = NSTextField(labelWithString: "Harf")
+    private var statusAfterTabs: NSLayoutConstraint?
+    private(set) var sessionStatus = NSTextField(labelWithString: "Harf")
     private let tabScroll = NSScrollView()
     private let tabButtons = NSStackView()
     private var tabChips: [Int: HarfTabChip] = [:]
@@ -43,6 +44,7 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
         updater.onStateChange = { [weak self] in self?.refreshUpdateMenu() }
+        updater.confirmRelaunch = { [weak self] in self?.confirmUpdateRelaunch() == true }
         updater.startAutomaticChecks()
         notifications.restorePresentationDelegate()
         HarfPalette.apply(terminalColors.scheme)
@@ -87,6 +89,10 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if approvedWindowClose || updater.isRelaunching { return .terminateNow }
         return confirmClosing(tabs.flatMap(\.panes), action: "Quit Harf") ? .terminateNow : .terminateCancel
+    }
+
+    func confirmUpdateRelaunch() -> Bool {
+        confirmClosing(tabs.flatMap(\.panes), action: "Quit and Update")
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -150,8 +156,13 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         tools.orientation = .horizontal
         tools.alignment = .centerY
         tools.spacing = 6
-        singleTabTitle.font = .systemFont(ofSize: 12, weight: .semibold)
-        singleTabTitle.textColor = HarfPalette.muted
+        sessionStatus.setContentCompressionResistancePriority(.init(760), for: .horizontal)
+        let centeredStatus = sessionStatus.centerXAnchor.constraint(equalTo: strip.centerXAnchor)
+        centeredStatus.priority = .defaultLow
+        statusAfterTabs = sessionStatus.leadingAnchor.constraint(greaterThanOrEqualTo: newTab.trailingAnchor, constant: 6)
+        sessionStatus.lineBreakMode = .byTruncatingTail
+        sessionStatus.font = .systemFont(ofSize: 12, weight: .semibold)
+        sessionStatus.textColor = HarfPalette.muted
         tools.translatesAutoresizingMaskIntoConstraints = false
 
         tabButtons.orientation = .horizontal
@@ -169,7 +180,7 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
-        for view in [tabScroll, newTab, tools, singleTabTitle] {
+        for view in [tabScroll, newTab, tools, sessionStatus] {
             view.translatesAutoresizingMaskIntoConstraints = false
             strip.addSubview(view)
         }
@@ -192,8 +203,9 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             newTab.trailingAnchor.constraint(lessThanOrEqualTo: tools.leadingAnchor, constant: -6),
             tools.trailingAnchor.constraint(equalTo: strip.trailingAnchor, constant: -8),
             tools.centerYAnchor.constraint(equalTo: strip.centerYAnchor),
-            singleTabTitle.centerXAnchor.constraint(equalTo: strip.centerXAnchor),
-            singleTabTitle.centerYAnchor.constraint(equalTo: strip.centerYAnchor),
+            sessionStatus.trailingAnchor.constraint(lessThanOrEqualTo: tools.leadingAnchor, constant: -6),
+            centeredStatus,
+            sessionStatus.centerYAnchor.constraint(equalTo: strip.centerYAnchor),
             divider.topAnchor.constraint(equalTo: strip.bottomAnchor),
             divider.heightAnchor.constraint(equalToConstant: 1),
             divider.leadingAnchor.constraint(equalTo: content.leadingAnchor),
@@ -275,9 +287,13 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         let visible = tabs.count > 1
         tabScroll.isHidden = !visible
         newTabButton?.isHidden = !visible
-        singleTabTitle.isHidden = visible
+        statusAfterTabs?.isActive = visible
         updateTitleRefresh()
-        for tab in tabs { updateTabButton(tab) }
+        for (index, tab) in tabs.enumerated() { updateTabButton(tab, position: index + 1) }
+        layoutTabButtons()
+    }
+
+    private func layoutTabButtons() {
         tabButtons.layoutSubtreeIfNeeded()
         let width = tabButtons.fittingSize.width
         tabButtons.setFrameSize(NSSize(width: width, height: 34))
@@ -285,15 +301,21 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         tabStrip.layoutSubtreeIfNeeded()
     }
 
-    private func updateTabButton(_ tab: TerminalTab) {
-        guard let chip = tabChips[tab.number],
-              let index = tabs.firstIndex(where: { $0 === tab }) else { return }
-        let position = index + 1
+    private func updateTabButton(_ tab: TerminalTab, position: Int) {
+        guard let chip = tabChips[tab.number] else { return }
         chip.update(title: tab.title, position: position, selected: tab === selectedTab, unread: tab.hasUnreadOutput)
+        updateTabTooltip(tab, position: position)
+    }
+
+    private func updateTabTooltip(_ tab: TerminalTab, position: Int) {
+        guard let chip = tabChips[tab.number] else { return }
         chip.selectButton.toolTip = if position <= 9 {
             "\(tab.fullTitle) (⌘\(position))"
         } else {
             tab.fullTitle
+        }
+        if let summary = tab.focusedPane?.command.summary {
+            chip.selectButton.toolTip = (chip.selectButton.toolTip ?? tab.fullTitle) + "\n" + summary
         }
     }
 
@@ -302,7 +324,28 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     private func updateTitleRefresh() {
-        guard tabs.count > 1, let window, window.isVisible,
+        let summary = selectedTab?.focusedPane?.command.summary
+        let status = "Harf" + (summary.map { " · " + $0 } ?? "")
+        if sessionStatus.stringValue != status { sessionStatus.stringValue = status }
+        // A shell at its prompt keeps its last locally verified title until the next command.
+        var needsRefresh = false
+        var changed = false
+        if tabs.count > 1 {
+            for (index, tab) in tabs.enumerated() {
+                guard tab.customTitle == nil, let pane = tab.focusedPane, pane.process.running else { continue }
+                guard let title = pane.idleTitle else {
+                    needsRefresh = true
+                    continue
+                }
+                if tab.sessionTitle != title {
+                    tab.sessionTitle = title
+                    updateTabButton(tab, position: index + 1)
+                    changed = true
+                }
+            }
+        }
+        if changed { layoutTabButtons() }
+        guard needsRefresh, let window, window.isVisible,
               !window.isMiniaturized, !NSApp.isHidden else {
             titleRefresh?.cancel()
             titleRefresh = nil
@@ -310,7 +353,7 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         }
         guard titleRefresh == nil else { return }
         titleRefresh = Task { [weak self] in
-            while !Task.isCancelled {
+            while !Task.isCancelled, self != nil {
                 self?.updateSessionTitles()
                 do {
                     try await Task.sleep(for: .seconds(1), tolerance: .milliseconds(200))
@@ -323,10 +366,13 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
     private func updateSessionTitles() {
         guard titleRefresh != nil, !updatingTitles else { return }
-        let pids = Set(tabs.compactMap { tab -> Int32? in
-            guard tab.customTitle == nil else { return nil }
-            return tab.focusedPane?.process.shellPid
-        }).filter { $0 > 0 }
+        var generations: [Int32: Int] = [:]
+        for tab in tabs {
+            guard tab.customTitle == nil, let pane = tab.focusedPane, pane.process.running,
+                  pane.idleTitle == nil, pane.process.shellPid > 0 else { continue }
+            generations[pane.process.shellPid] = pane.titleGeneration
+        }
+        let pids = Array(generations.keys)
         guard !pids.isEmpty else { return }
         updatingTitles = true
         Task {
@@ -338,13 +384,18 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             updatingTitles = false
             guard titleRefresh != nil else { return }
             var changed = false
-            for tab in tabs {
-                guard tab.customTitle == nil, let pid = tab.focusedPane?.process.shellPid,
-                      let title = titles[pid], tab.sessionTitle != title else { continue }
+            for (index, tab) in tabs.enumerated() {
+                guard tab.customTitle == nil, let pane = tab.focusedPane, pane.process.running,
+                      generations[pane.process.shellPid] == pane.titleGeneration,
+                      let title = titles[pane.process.shellPid] else { continue }
+                if pane.command.atPrompt { pane.idleTitle = title }
+                guard tab.sessionTitle != title else { continue }
                 tab.sessionTitle = title
+                updateTabButton(tab, position: index + 1)
                 changed = true
             }
-            if changed { refreshTabButtons() }
+            if changed { layoutTabButtons() }
+            updateTitleRefresh()
         }
     }
 
@@ -359,7 +410,9 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
                           activity.isCurrent(generation) else { return }
                     for pane in tab.panes { pane.setProcessOutputHandler(nil) }
                     tab.hasUnreadOutput = true
-                    self.updateTabButton(tab)
+                    if let index = self.tabs.firstIndex(where: { $0 === tab }) {
+                        self.updateTabButton(tab, position: index + 1)
+                    }
                 }
             }
         }
@@ -368,6 +421,7 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private func startPane(in tab: TerminalTab, after source: HarfTerminalView? = nil,
                            sideBySide: Bool = true, directory: String? = nil) {
         let pane = makeTerminal(frame: tab.split.bounds, scheme: terminalColors.scheme)
+        pane.monitor.clearHistory(enabled: inheritedEnvironment["HARF_COMMAND_HISTORY"] != "0")
         pane.processDelegate = self
         let frame = tab.append(pane, after: source, sideBySide: sideBySide)
         frame.onClose = { [weak self, weak pane] in
@@ -375,8 +429,30 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         }
         pane.onFocus = { [weak self, weak tab, weak pane] in
             guard let self, let tab, let pane, self.selectedTab === tab else { return }
+            guard tab.lastFocusedPane !== pane else { return }
             tab.lastFocusedPane = pane
+            if let index = self.tabs.firstIndex(where: { $0 === tab }) {
+                self.updateTabTooltip(tab, position: index + 1)
+            }
             tab.updatePaneHeaders()
+            self.updateTitleRefresh()
+            self.updateSessionTitles()
+        }
+        pane.onCommandChange = { [weak self, weak tab, weak pane] completion in
+            guard let self, let tab, let pane else { return }
+            if let completion, self.notifications.enabled,
+               pane.isHiddenOrHasHiddenAncestor || self.backgroundTab(containing: pane) != nil,
+               let index = tab.panes.firstIndex(where: { $0 === pane }),
+               let summary = completion.summary {
+                self.notifications.post(title: "Harf · Terminal \(tab.number) · Pane \(index + 1)",
+                                        body: "Command finished · " + summary, tabNumber: tab.number)
+            }
+            if self.selectedTab === tab, tab.panes.count > 1 { tab.updatePaneHeaders() }
+            guard tab.focusedPane === pane else { return }
+            if self.tabs.count > 1, let index = self.tabs.firstIndex(where: { $0 === tab }) {
+                self.updateTabTooltip(tab, position: index + 1)
+            }
+            self.updateTitleRefresh()
             self.updateSessionTitles()
         }
         pane.addWorkspaceMenuItems = { [weak self] menu in self?.addWorkspaceMenuItems(to: menu) }
@@ -387,12 +463,15 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         let preferredShell = inherited["SHELL"] ?? "/bin/zsh"
         let executable = preferredShell.hasPrefix("/") &&
             FileManager.default.isExecutableFile(atPath: preferredShell) ? preferredShell : "/bin/zsh"
+        let launch = ShellLaunch(executable: executable, inherited: inherited)
         pane.startProcess(
             executable: executable,
-            environment: shellEnvironment(from: inherited),
+            args: launch.arguments,
+            environment: launch.environment,
             execName: "-" + URL(fileURLWithPath: executable).lastPathComponent,
             currentDirectory: directory ?? FileManager.default.homeDirectoryForCurrentUser.path
         )
+        updateTitleRefresh()
         updateSessionTitles()
     }
 
@@ -400,6 +479,10 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         guard let pane else { return }
         tab.lastFocusedPane = pane
         window?.makeFirstResponder(pane)
+        if let index = tabs.firstIndex(where: { $0 === tab }) {
+            updateTabTooltip(tab, position: index + 1)
+        }
+        updateTitleRefresh()
         updateSessionTitles()
         refreshPaneControls()
     }
@@ -525,7 +608,33 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         }
     }
 
+    private func addCommandItems(to menu: NSMenu) {
+        if !menu.items.isEmpty { menu.addItem(.separator()) }
+        addItem("Command History…", to: menu, action: #selector(showHistory(_:)), key: "r", modifiers: [.command, .shift])
+        addItem("Previous Command", to: menu, action: #selector(previousCommand(_:)), key: "\u{F700}", modifiers: [.command, .option])
+        addItem("Next Command", to: menu, action: #selector(nextCommand(_:)), key: "\u{F701}", modifiers: [.command, .option])
+        addItem("Copy Latest Output", to: menu, action: #selector(copyLatestOutput(_:)), key: "c", modifiers: [.command, .shift])
+    }
+
+    @objc private func showHistory(_ sender: Any?) {
+        guard let window, window.attachedSheet == nil, let pane = selectedTab?.focusedPane else { return }
+        CommandHistorySheet(pane: pane).present(in: window)
+    }
+
+    @objc private func previousCommand(_ sender: Any?) {
+        if selectedTab?.focusedPane?.navigateCommand(previous: true) != true { NSSound.beep() }
+    }
+
+    @objc private func nextCommand(_ sender: Any?) {
+        if selectedTab?.focusedPane?.navigateCommand(previous: false) != true { NSSound.beep() }
+    }
+
+    @objc private func copyLatestOutput(_ sender: Any?) {
+        if selectedTab?.focusedPane?.copyLatestOutput() != true { NSSound.beep() }
+    }
+
     private func addWorkspaceMenuItems(to menu: NSMenu) {
+        addCommandItems(to: menu)
         menu.addItem(.separator())
         addItem("New Tab", to: menu, action: #selector(addTab(_:)), key: "t")
         addItem("Split Right", to: menu, action: #selector(splitRight(_:)), key: "d")
@@ -558,15 +667,17 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         HarfPalette.apply(scheme)
         window?.backgroundColor = scheme.background.nativeColor
         window?.contentView?.layer?.backgroundColor = HarfPalette.canvas.cgColor
-        singleTabTitle.textColor = HarfPalette.muted
+        sessionStatus.textColor = HarfPalette.muted
         tabStrip.layer?.backgroundColor = HarfPalette.chrome.cgColor
         titleDivider.layer?.backgroundColor = HarfPalette.stroke.cgColor
-        for tab in tabs {
+        for button in tabStrip.titleButtons { button.contentTintColor = HarfPalette.text }
+        for (index, tab) in tabs.enumerated() {
             tab.updatePaneHeaders()
-            updateTabButton(tab)
-        }
-        for tab in tabs {
-            for pane in tab.panes { scheme.apply(to: pane) }
+            updateTabButton(tab, position: index + 1)
+            for pane in tab.panes {
+                scheme.apply(to: pane)
+                for case let bar as HarfFindBar in pane.subviews { bar.refreshColors() }
+            }
         }
     }
 
@@ -692,6 +803,8 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
 
     func processTerminated(source: TerminalView, exitCode: Int32?) {
+        (source as? HarfTerminalView)?.stopObservingCommands()
+        selectedTab?.updatePaneHeaders()
         let reason = exitCode.map { "Shell exited (\($0))" } ?? "Shell ended"
         source.feed(text: "\r\n[\(reason)]\r\n")
         if let tab = tabs.first(where: { $0.focusedPane === source }) {
@@ -728,6 +841,10 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
+        case #selector(showHistory(_:)):
+            return inheritedEnvironment["HARF_COMMAND_HISTORY"] != "0" && selectedTab?.focusedPane != nil && window?.attachedSheet == nil
+        case #selector(previousCommand(_:)), #selector(nextCommand(_:)), #selector(copyLatestOutput(_:)):
+            return selectedTab?.focusedPane?.canBrowseCommands == true
         case #selector(splitRight(_:)), #selector(splitDown(_:)):
             return canSplit
         case #selector(togglePaneZoom(_:)):
@@ -791,6 +908,8 @@ final class HarfAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         addItem("Find Previous", to: edit, action: #selector(find(_:)), key: "g", modifiers: [.command, .shift]).tag = NSTextFinder.Action.previousMatch.rawValue
 
         let terminal = menu("Terminal")
+        addCommandItems(to: terminal)
+        terminal.addItem(.separator())
         addItem("Next Tab", to: terminal, action: #selector(nextTab(_:)), key: "\t", modifiers: .control)
         addItem("Previous Tab", to: terminal, action: #selector(previousTab(_:)), key: "\t", modifiers: [.control, .shift])
         let numberedItem = NSMenuItem(title: "Select Tab", action: nil, keyEquivalent: "")

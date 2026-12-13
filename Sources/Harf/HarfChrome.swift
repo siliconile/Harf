@@ -8,12 +8,31 @@ enum HarfPalette {
     static var chrome: NSColor { scheme.background.nativeColor }
     static var raised: NSColor { scheme.background.nativeColor.blended(withFraction: 0.10, of: scheme.foreground.nativeColor) ?? scheme.background.nativeColor }
     static var stroke: NSColor { scheme.background.nativeColor.blended(withFraction: 0.18, of: scheme.foreground.nativeColor) ?? scheme.background.nativeColor }
-    static var text: NSColor { scheme.foreground.nativeColor }
-    static var muted: NSColor { scheme.background.nativeColor.blended(withFraction: 0.62, of: scheme.foreground.nativeColor) ?? scheme.foreground.nativeColor }
-    static var accent: NSColor { scheme.ansi[12].nativeColor }
+    private(set) static var text = TerminalColorScheme.apprentice.foreground.nativeColor
+    private(set) static var muted = text
+    private(set) static var accent = TerminalColorScheme.apprentice.ansi[12].nativeColor
 
     static func apply(_ scheme: TerminalColorScheme) {
         self.scheme = scheme
+        // Keep controls readable even when a custom terminal palette has low contrast.
+        let background = luminance(chrome)
+        let fallback: NSColor = background > 0.179 ? .black : .white
+        func readable(_ color: NSColor, on surface: NSColor, fallback: NSColor) -> NSColor {
+            let a = luminance(color), b = luminance(surface)
+            return (max(a, b) + 0.05) / (min(a, b) + 0.05) >= 4.5 ? color : fallback
+        }
+        text = readable(scheme.foreground.nativeColor, on: chrome, fallback: fallback)
+        muted = readable(chrome.blended(withFraction: 0.72, of: text) ?? text, on: chrome, fallback: text)
+        accent = readable(scheme.ansi[12].nativeColor, on: raised,
+                          fallback: luminance(raised) > 0.179 ? .black : .white)
+    }
+
+    private static func luminance(_ color: NSColor) -> CGFloat {
+        let rgb = color.usingColorSpace(.sRGB) ?? color
+        func linear(_ c: CGFloat) -> CGFloat {
+            c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent) + 0.0722 * linear(rgb.blueComponent)
     }
 }
 
@@ -222,8 +241,11 @@ final class HarfPaneFrame: NSView {
         header.wantsLayer = true
         closeButton = chromeButton("xmark", label: "Close Pane", target: self, action: #selector(closePane))
         label.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+        label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
-        for view in [header, terminal] {
+        terminal.marks.clipsToBounds = true
+        terminal.marks.toolTip = "Click a mark to select command output. ⌘-click to copy."
+        for view in [header, terminal, terminal.marks] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -237,11 +259,16 @@ final class HarfPaneFrame: NSView {
             header.trailingAnchor.constraint(equalTo: trailingAnchor),
             label.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 10),
             label.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -4),
             closeButton.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -3),
             closeButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             terminal.topAnchor.constraint(equalTo: header.bottomAnchor),
             terminal.bottomAnchor.constraint(equalTo: bottomAnchor),
-            terminal.leadingAnchor.constraint(equalTo: leadingAnchor),
+            terminal.marks.leadingAnchor.constraint(equalTo: leadingAnchor),
+            terminal.marks.widthAnchor.constraint(equalToConstant: CommandMarks.width),
+            terminal.marks.topAnchor.constraint(equalTo: terminal.topAnchor),
+            terminal.marks.bottomAnchor.constraint(equalTo: terminal.bottomAnchor),
+            terminal.leadingAnchor.constraint(equalTo: terminal.marks.trailingAnchor),
             terminal.trailingAnchor.constraint(equalTo: trailingAnchor)
         ])
         header.isHidden = true
@@ -254,9 +281,12 @@ final class HarfPaneFrame: NSView {
         header.isHidden = !split
         headerHeight.constant = split ? 28 : 0
         header.layer?.backgroundColor = (active ? HarfPalette.raised : HarfPalette.chrome).cgColor
-        label.stringValue = "Pane \(number)"
+        label.stringValue = "Pane \(number)" + (terminal.command.summary.map { " · " + $0 } ?? "")
         closeButton.setAccessibilityLabel("Close Pane \(number)")
         closeButton.toolTip = "Close Pane \(number)"
+        closeButton.contentTintColor = HarfPalette.text
+        label.font = .monospacedSystemFont(ofSize: 12, weight: active ? .bold : .regular)
+        label.setAccessibilityLabel(label.stringValue + (active ? ", focused" : ""))
         label.textColor = active ? HarfPalette.accent : HarfPalette.muted
     }
 

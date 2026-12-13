@@ -4,7 +4,9 @@ import SwiftTerm
 @MainActor
 final class HarfFindBar: NSView, TerminalFindBar, NSSearchFieldDelegate {
     weak var findBarDelegate: TerminalFindBarDelegate?
+    private var statusHeight: NSLayoutConstraint!
     private let field = NSSearchField()
+    private let statusLabel = NSTextField(labelWithString: "No matches")
     private var pendingSearch: DispatchWorkItem?
     var options: SearchOptions { SearchOptions() }
 
@@ -20,8 +22,6 @@ final class HarfFindBar: NSView, TerminalFindBar, NSSearchFieldDelegate {
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 264, height: 38))
         wantsLayer = true
-        layer?.backgroundColor = HarfPalette.chrome.cgColor
-        layer?.borderColor = HarfPalette.stroke.cgColor
         layer?.borderWidth = 1
         layer?.cornerRadius = 8
 
@@ -39,17 +39,38 @@ final class HarfFindBar: NSView, TerminalFindBar, NSSearchFieldDelegate {
         row.spacing = 2
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
+        statusLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.isHidden = true
+        addSubview(statusLabel)
+        statusHeight = statusLabel.heightAnchor.constraint(equalToConstant: 0)
+        statusHeight.isActive = true
+        refreshColors()
+        let preferredWidth = field.widthAnchor.constraint(greaterThanOrEqualToConstant: 120)
+        preferredWidth.priority = .defaultHigh
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         NSLayoutConstraint.activate([
             row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
             row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
             row.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
-            field.widthAnchor.constraint(greaterThanOrEqualToConstant: 120)
+            statusLabel.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 4),
+            statusLabel.topAnchor.constraint(equalTo: row.bottomAnchor),
+            statusLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            preferredWidth
         ])
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
+
+    func refreshColors() {
+        layer?.backgroundColor = HarfPalette.chrome.cgColor
+        layer?.borderColor = HarfPalette.stroke.cgColor
+        statusLabel.textColor = HarfPalette.text
+        for case let row as NSStackView in subviews {
+            for case let button as NSButton in row.arrangedSubviews { button.contentTintColor = HarfPalette.text }
+        }
+    }
 
     func focusSearchField() {
         window?.makeFirstResponder(field)
@@ -63,7 +84,8 @@ final class HarfFindBar: NSView, TerminalFindBar, NSSearchFieldDelegate {
     }
 
     func setFindStatus(_ status: TerminalFindStatus) {
-        field.textColor = status == .notFound ? .systemOrange : .labelColor
+        statusLabel.isHidden = status != .notFound
+        statusHeight.constant = status == .notFound ? 16 : 0
         field.toolTip = status == .notFound ? "No matches" : nil
         field.setAccessibilityHelp(field.toolTip)
     }
