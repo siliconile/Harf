@@ -57,27 +57,24 @@ func chromeButton(_ symbol: String, label: String,
 @MainActor
 final class HarfWindow: NSWindow {
     weak var tabStrip: HarfTabStrip?
+    var shortcuts = KeyboardShortcuts()
     var onSplitShortcut: ((Bool) -> Bool)?
     var onZoomShortcut: (() -> Bool)?
 
     override func sendEvent(_ event: NSEvent) {
         // The full-size content view extends behind the native title bar.
         // Deliver strip clicks before AppKit can treat them as title-bar drags.
-        if (event.type == .leftMouseDown || event.type == .leftMouseUp),
+        if (event.type == .leftMouseDown || event.type == .leftMouseUp || event.type == .leftMouseDragged || event.type == .keyDown),
            tabStrip?.handleMouseEvent(event) == true { return }
         super.sendEvent(event)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
-        if event.type == .keyDown, modifiers == [.command, .shift],
-           event.charactersIgnoringModifiers == "\r", onZoomShortcut?() == true {
-            return true
-        }
-        if event.type == .keyDown, event.charactersIgnoringModifiers?.lowercased() == "d",
-           modifiers == .command || modifiers == [.command, .shift],
-           onSplitShortcut?(!modifiers.contains(.shift)) == true {
-            return true
+        if event.type == .keyDown, event.modifierFlags.contains(.command), attachedSheet == nil {
+            let binding = KeyBinding(event: event)
+            if binding == shortcuts[.zoomPane], onZoomShortcut?() == true { return true }
+            if binding == shortcuts[.splitRight], onSplitShortcut?(true) == true { return true }
+            if binding == shortcuts[.splitBelow], onSplitShortcut?(false) == true { return true }
         }
         return super.performKeyEquivalent(with: event)
     }
@@ -90,14 +87,51 @@ final class HarfTabStrip: NSView {
     weak var tabScroll: NSScrollView?
     var titleButtons: [NSButton] = []
 
+    var onTabDrag: ((Int, NSPoint, Bool) -> Void)?
+    var onCancelDrag: (() -> Void)?
     private weak var pressedButton: NSButton?
+    private var candidate: (number: Int, origin: NSPoint)?
+    private var dragging = false
+
+    func cancelDrag() {
+        pressedButton?.highlight(false)
+        pressedButton = nil
+        candidate = nil
+        if dragging { onCancelDrag?() }
+        dragging = false
+    }
+
+    override func layout() {
+        super.layout()
+        guard let window, !window.styleMask.contains(.fullScreen) else { return }
+        let center = NSPoint(x: bounds.midX, y: bounds.midY)
+        for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            guard let button = window.standardWindowButton(type),
+                  let parent = button.superview else { continue }
+            let y = convert(center, to: parent).y - button.frame.height / 2
+            if button.frame.minY != y {
+                button.setFrameOrigin(NSPoint(x: button.frame.minX, y: y))
+            }
+        }
+    }
 
     func handleMouseEvent(_ event: NSEvent) -> Bool {
         switch event.type {
+        case .keyDown:
+            guard candidate != nil, event.keyCode == 53 else { return false }
+            cancelDrag()
+            return true
         case .leftMouseDown:
+            cancelDrag()
             guard let window, let hit = hitView(at: event.locationInWindow) else { return false }
             if hit is NSScroller { return false }
+            let stack = tabScroll?.documentView as? NSStackView
             if let button = hit as? NSButton {
+                if button.isEnabled, stack?.arrangedSubviews.contains(where: {
+                    ($0 as? HarfTabChip)?.selectButton === button
+                }) == true {
+                    candidate = (button.tag, event.locationInWindow)
+                }
                 if button.isEnabled {
                     pressedButton = button
                     button.highlight(true)
@@ -105,10 +139,31 @@ final class HarfTabStrip: NSView {
             } else if event.clickCount == 2 {
                 onNewTab?()
             } else if event.clickCount == 1 {
-                window.performDrag(with: event)
+                if event.modifierFlags.contains(.option), stack?.arrangedSubviews.count == 1,
+                   let chip = stack?.arrangedSubviews.first as? HarfTabChip {
+                    candidate = (chip.selectButton.tag, event.locationInWindow)
+                } else {
+                    window.performDrag(with: event)
+                }
             }
             return true
+        case .leftMouseDragged:
+            guard let candidate, let window else { return false }
+            let point = event.locationInWindow
+            if !dragging {
+                guard hypot(point.x - candidate.origin.x, point.y - candidate.origin.y) >= 5 else { return true }
+                dragging = true
+                pressedButton?.highlight(false)
+            }
+            onTabDrag?(candidate.number, window.convertPoint(toScreen: point), false)
+            return true
         case .leftMouseUp:
+            if let candidate, dragging, let window {
+                cancelDrag()
+                onTabDrag?(candidate.number, window.convertPoint(toScreen: event.locationInWindow), true)
+                return true
+            }
+            candidate = nil
             guard let button = pressedButton else { return false }
             pressedButton = nil
             button.highlight(false)

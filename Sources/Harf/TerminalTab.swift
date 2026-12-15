@@ -43,6 +43,7 @@ final class TerminalTab {
     weak var lastFocusedPane: HarfTerminalView?
     var hasUnreadOutput = false
     var customTitle: String?
+    var pendingSession: WorkspaceSession.Tab?
     var sessionTitle: String?
     var fullTitle: String { customTitle ?? sessionTitle ?? "Terminal \(number)" }
     var title: String { customTitle ?? sessionTitle.map { TerminalSessionTitle.display($0) } ?? "Terminal \(number)" }
@@ -64,6 +65,10 @@ final class TerminalTab {
         split.autoresizingMask = [.width, .height]
         view.autoresizingMask = [.width, .height]
         view.addSubview(split)
+    }
+
+    func frame(for pane: HarfTerminalView) -> HarfPaneFrame? {
+        frames[ObjectIdentifier(pane)]
     }
 
     func zoomPane(_ pane: HarfTerminalView) {
@@ -183,5 +188,46 @@ final class TerminalTab {
         activity.setHidden(false)
         for pane in panes { remove(pane) }
         view.removeFromSuperview()
+    }
+}
+
+extension TerminalTab {
+    func snapshot() -> WorkspaceSession.Tab {
+        if var saved = pendingSession {
+            saved.title = customTitle
+            return saved
+        }
+        let focused = focusedPane.flatMap { panes.firstIndex(of: $0) } ?? 0
+        let directories = panes.map { pane in
+            (pane.process.running ? TerminalSessionTitle.workingDirectory(shellPID: pane.process.shellPid) : nil)
+                ?? FileManager.default.homeDirectoryForCurrentUser.path
+        }
+        var children = split.arrangedSubviews
+        let branchIndex = children.firstIndex { $0 is HarfSplitView }
+        let branch = branchIndex.flatMap { children[$0] as? HarfSplitView }
+        if let branch, let branchIndex, branch.arrangedSubviews.count == 2 {
+            children[branchIndex] = branch.arrangedSubviews[0]
+            children.append(branch.arrangedSubviews[1])
+        }
+        let order = children.compactMap { child -> Int? in
+            let frame = child === zoom?.placeholder ? zoom?.frame : child as? HarfPaneFrame
+            return panes.firstIndex { $0 === frame?.terminal }
+        }
+        return .init(title: customTitle, directories: directories, focused: focused, zoomed: isZoomed,
+                     root: panes.count > 1 ? .init(split) : nil, branch: branch.map(WorkspaceSession.Divider.init),
+                     branchIndex: branchIndex, order: order)
+    }
+
+    func restoreLayout(_ saved: WorkspaceSession.Tab) {
+        let createdPanes = panes
+        for (index, original) in saved.order.enumerated() { panes[original] = createdPanes[index] }
+        saved.root?.apply(to: split)
+        if let index = saved.branchIndex, let branch = split.arrangedSubviews[index] as? HarfSplitView {
+            saved.branch?.apply(to: branch)
+        }
+        lastFocusedPane = panes[saved.focused]
+        updatePaneHeaders()
+        if saved.zoomed { zoomPane(panes[saved.focused]) }
+        view.layoutSubtreeIfNeeded()
     }
 }

@@ -62,6 +62,19 @@ final class HarfTerminalView: LocalProcessTerminalView {
         observeCommands()
     }
 
+    func updatePreferences(from previous: TerminalPreferences, to next: TerminalPreferences) {
+        if previous.cursor != next.cursor { setCursorStyle(next.cursor) }
+        guard previous.scrollback != next.scrollback else { return }
+        if next.scrollback < previous.scrollback,
+           let snapshot = terminalContentSnapshot(region: .rows(0..<0), buffer: .normal),
+           snapshot.liveTopRow - snapshot.capturedRange.lowerBound > next.scrollback {
+            navigatedPrompt = nil
+            selectNone()
+            marks.reset()
+        }
+        changeScrollback(next.scrollback == 0 ? nil : next.scrollback)
+    }
+
     var canBrowseCommands: Bool {
         terminalInputStateSnapshot()?.isAlternateBuffer == false && command != .unavailable
     }
@@ -137,6 +150,34 @@ final class HarfTerminalView: LocalProcessTerminalView {
 
     func focusFromPointer() {
         if window?.makeFirstResponder(self) == true { onFocus?() }
+    }
+
+    // Limit custom resolution to the synchronous policy check for a visible
+    // path. Hover previews and explicit OSC 8 links retain SwiftTerm's policy.
+    private var clickedPathResolver: ((String) -> TerminalLocalLinkResolution)?
+
+    override func resolveLocalLink(_ link: String, shellDirectory: URL?) -> TerminalLocalLinkResolution {
+        clickedPathResolver?(link) ?? .useDefault
+    }
+
+    var openFileLink: (TerminalFileLink) -> Void = { $0.open() }
+
+    func openLink(_ request: TerminalLinkRequest) {
+        guard !request.isExplicit else { request.openDefault(); return }
+        var local = false
+        var location: TerminalFileLink?
+        clickedPathResolver = { [self] link in
+            local = true
+            let directory = process.running ? TerminalSessionTitle.workingDirectory(shellPID: process.shellPid) : nil
+            location = TerminalFileLink(link, directory: directory)
+            guard let location else { return .blocked }
+            return .file(location.file)
+        }
+        let allowed = request.isAllowedByDefaultPolicy()
+        clickedPathResolver = nil
+        guard local else { request.openDefault(); return }
+        guard allowed, let location else { NSSound.beep(); return }
+        openFileLink(location)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -241,6 +282,10 @@ func escapedFilePaths(_ urls: [URL]) -> String? {
 @MainActor
 private final class HarfTerminalDelegate: TerminalViewDelegate {
     static let shared = HarfTerminalDelegate()
+
+    func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
+        (source as? HarfTerminalView)?.openLink(request)
+    }
 
     func clipboardRead(source: TerminalView) -> Data? { nil }
     func clipboardCopy(source: TerminalView, content: Data) {}

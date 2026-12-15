@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CryptoKit
 import Darwin
 import Metal
@@ -432,6 +433,61 @@ struct HarfTests {
         #expect(newGeneration != hiddenGeneration)
     }
 
+    @Test func sourceLocationCommandClickUsesCheckedTarget() async throws {
+        let view = try #require(terminalView() as? HarfTerminalView)
+        let window = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = view
+        var opened: [TerminalFileLink] = []
+        view.openFileLink = { opened.append($0) }
+        view.feed(text: "/etc/hosts:12:3")
+        try await waitUntil { view.caretFrame.minX > 40 }
+        let point = view.convert(NSPoint(x: 3 * view.caretFrame.width, y: view.caretFrame.midY), to: nil)
+        for flags: NSEvent.ModifierFlags in [[], .command] {
+            for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(
+                    with: type, location: point, modifierFlags: flags, timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                ))
+                if type == .leftMouseDown { view.mouseDown(with: event) } else { view.mouseUp(with: event) }
+            }
+            #expect(opened.count == (flags.isEmpty ? 0 : 1))
+        }
+        #expect(opened.first == TerminalFileLink("/etc/hosts:12:3", directory: nil))
+    }
+
+    @Test func sourceLocationPreservesCoordinatesAndEscapesEditorURLs() throws {
+        let model = HeadlessTerminal(onEnd: { _ in })
+        model.terminal.feed(text: "Sources/Harf/Harf.swift:42:8: error")
+        let link = try #require(model.terminal.link(
+            at: .screen(Position(col: 5, row: 0)), mode: .explicitAndImplicit))
+        #expect(link == "Sources/Harf/Harf.swift:42:8")
+        let target = try #require(TerminalFileLink(link, directory: "/Users/مشروع #1?"))
+        #expect(target.suffix == ":42:8")
+        for scheme in ["vscode", "cursor"] {
+            let url = try #require(target.editorURL(scheme: scheme))
+            #expect(url.scheme == scheme && url.host == "file")
+            #expect(url.path == "/Users/مشروع #1?/Sources/Harf/Harf.swift:42:8")
+            #expect(url.query == nil && url.fragment == nil)
+        }
+        #expect(TerminalFileLink(link, directory: nil) == nil)
+        #expect(TerminalFileLink("~/test.swift:12", directory: nil)?.suffix == ":12")
+    }
+
+    @Test func sourceLocationHonorsLiteralNamesAndFilePolicy() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("test.txt:12")
+        try Data().write(to: file)
+        let literal = try #require(TerminalFileLink("./test.txt:12", directory: folder.path))
+        #expect(literal.suffix.isEmpty)
+        #expect(literal.file == file.resolvingSymlinksInPath())
+        let request = TerminalLinkRequest(link: literal.file.absoluteString, params: [:], isExplicit: false)
+        #expect(request.isAllowedByDefaultPolicy())
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        #expect(!request.isAllowedByDefaultPolicy())
+    }
+
     @Test func inheritedLinkLookupHandlesPlainAndOSC8URLs() {
         let model = HeadlessTerminal(onEnd: { _ in })
         model.terminal.feed(text: "forward: https://example.test/arabic\r\n")
@@ -463,13 +519,360 @@ struct HarfTests {
         #expect(view.terminalStateSnapshot().visibleRows == original)
     }
 
+    @Test func restoredWindowFitsAvailableDisplays() {
+        let main = NSRect(x: 0, y: 40, width: 1280, height: 720)
+        let left = NSRect(x: -1600, y: 0, width: 1600, height: 900)
+        let minimum = NSSize(width: 555, height: 250)
+        var session = WorkspaceSession(selected: 0, tabs: [])
+        #expect(session.restoredFrame(on: [main], minimum: minimum) == nil)
+        session.windowFrame = NSRect(x: -1200, y: 100, width: 800, height: 500)
+        #expect(session.restoredFrame(on: [main, left], minimum: minimum) == session.windowFrame)
+        #expect(session.restoredFrame(on: [main], minimum: minimum) == NSRect(x: 240, y: 150, width: 800, height: 500))
+        session.windowFrame = NSRect(x: -100, y: -30, width: 2000, height: 1100)
+        #expect(session.restoredFrame(on: [main], minimum: minimum) == main)
+        session.windowFrame = NSRect(x: 1200, y: 710, width: 100, height: 80)
+        #expect(session.restoredFrame(on: [main], minimum: minimum) == NSRect(x: 725, y: 510, width: 555, height: 250))
+    }
+
+    @Test func invalidSessionCannotIndexMissingPanes() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tab = WorkspaceSession.Tab(title: nil, directories: ["/"], focused: 0, zoomed: false,
+                                       root: nil, branch: nil, branchIndex: nil, order: [1])
+        let saved = WorkspaceSession(selected: 0, tabs: [tab])
+        defaults.set(try JSONEncoder().encode(saved), forKey: WorkspaceSession.key)
+        #expect(WorkspaceSession.load(from: defaults) == nil)
+    }
+
+    @Test func workspaceMenuReloadsNamesAndRejectsDamagedLayouts() throws {
+        _ = NSApplication.shared
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tab = WorkspaceSession.Tab(directories: ["/"], focused: 0, zoomed: false, order: [0])
+        let good = WorkspaceSession(selected: 0, tabs: [tab])
+        let bad = WorkspaceSession(selected: 1, tabs: [tab])
+        defaults.set(["Valid": try JSONEncoder().encode([good]),
+                      "Damaged": try JSONEncoder().encode([good, bad])], forKey: WorkspaceMenu.key)
+        var opened = 0
+        var alerts = 0
+        let manager = WorkspaceMenu(defaults: try #require(UserDefaults(suiteName: suite)),
+                                    capture: { _ in [] }, open: { opened += $0.count })
+        manager.runAlert = { _ in
+            alerts += 1
+            return .alertFirstButtonReturn
+        }
+        let menu = NSMenu()
+        manager.install(in: menu)
+        let damaged = try #require(menu.item(withTitle: "Damaged")?.submenu)
+        try performContextItem("Open in New Windows", in: damaged)
+        #expect(opened == 0)
+        #expect(alerts == 1)
+        let valid = try #require(menu.item(withTitle: "Valid")?.submenu)
+        try performContextItem("Open in New Windows", in: valid)
+        #expect(opened == 1)
+        try performContextItem("Delete…", in: valid)
+        #expect(menu.item(withTitle: "Valid") != nil)
+    }
+
+    @Test func namedWorkspacesReopenWithoutReplacingLiveWindows() throws {
+        let app = NSApplication.shared
+        let previousMenu = app.mainMenu
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.set(false, forKey: WorkspaceSession.preference)
+        let delegate = HarfAppDelegate(environment: [
+            "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
+        ], defaults: defaults)
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer {
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            defaults.removePersistentDomain(forName: suite)
+            app.mainMenu = previousMenu
+        }
+        var answer = "  مشروع  "
+        var confirm = false
+        delegate.workspaces.runAlert = { alert in
+            if let field = alert.accessoryView as? NSTextField {
+                field.stringValue = answer
+                return .alertFirstButtonReturn
+            }
+            return confirm ? .alertSecondButtonReturn : .alertFirstButtonReturn
+        }
+        let menu = try #require(app.mainMenu?.items.compactMap(\.submenu).first { $0.title == "Workspaces" })
+        func saved(_ name: String) throws -> NSMenu {
+            try #require(menu.item(withTitle: name)?.submenu)
+        }
+        let original = try #require(delegate.selectedTab)
+        original.customTitle = "Server"
+        let pane = try #require(original.focusedPane)
+        let pid = pane.process.shellPid
+        delegate.addTab(nil)
+        try performSplitShortcut(in: try #require(delegate.windows.last?.window), below: true)
+        try performMenuItem("File", "New Window")
+        delegate.selectedTab?.customTitle = "Client"
+        try performMenuItem("Workspaces", "Save All Windows…")
+        try performMenuItem("Workspaces", "Save Current Window…") // Cancel replacement.
+        try performContextItem("Open in New Windows", in: saved("مشروع"))
+        try #require(delegate.windows.count == 4)
+        let restored = delegate.windows[2]
+        #expect(restored.tabs.count == 2)
+        #expect(restored.tabs.first?.customTitle == "Server")
+        #expect(restored.tabs.first?.panes.isEmpty == true)
+        #expect(restored.selectedTab?.panes.count == 2)
+        #expect(delegate.selectedTab?.customTitle == "Client")
+        #expect(pane.process.shellPid == pid && pane.process.running)
+        answer = "Frontend"
+        try performContextItem("Rename…", in: saved("مشروع"))
+        #expect(menu.item(withTitle: "مشروع") == nil)
+        confirm = true
+        try performMenuItem("Workspaces", "Save Current Window…")
+        try performContextItem("Open in New Windows", in: saved("Frontend"))
+        #expect(delegate.windows.count == 5)
+        #expect(delegate.selectedTab?.customTitle == "Client")
+        #expect(defaults.object(forKey: WorkspaceSession.key) == nil)
+        try performContextItem("Delete…", in: saved("Frontend"))
+        #expect(defaults.object(forKey: WorkspaceMenu.key) == nil)
+        #expect(delegate.windows.count == 5)
+    }
+
+    @Test func draggingTabsPreservesLiveSplitsAndOrder() throws {
+        let app = NSApplication.shared
+        let previousMenu = app.mainMenu
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let delegate = HarfAppDelegate(environment: [
+            "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
+        ], defaults: defaults)
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer {
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            defaults.removePersistentDomain(forName: suite)
+            app.mainMenu = previousMenu
+        }
+        let source = try #require(delegate.windows.first)
+        let window = try #require(source.window as? HarfWindow)
+        let first = try #require(source.selectedTab)
+        source.addTab(nil)
+        let moved = try #require(source.selectedTab)
+        moved.customTitle = "جلسة"
+        try performSplitShortcut(in: window, below: false)
+        let pids = moved.panes.map { $0.process.shellPid }
+        let focused = moved.focusedPane
+        func center(_ tab: TerminalTab) throws -> NSPoint {
+            let content = try #require(window.contentView)
+            content.layoutSubtreeIfNeeded()
+            let button = try #require(buttons(in: content).first {
+                $0.tag == tab.number && $0.accessibilityLabel()?.hasPrefix("Close ") == false
+            })
+            return button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+        }
+        func drag(_ window: NSWindow, from start: NSPoint, to end: NSPoint, option: Bool = false) throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(with: type, location: type == .leftMouseDown ? start : end,
+                    modifierFlags: option ? .option : [], timestamp: 0, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1))
+                window.sendEvent(event)
+            }
+        }
+        try drag(window, from: center(moved), to: center(first))
+        #expect(source.tabs.first === moved)
+        #expect(source.selectedTab === moved)
+        try drag(window, from: center(moved), to: NSPoint(x: -20, y: 100))
+        try #require(delegate.windows.count == 2)
+        let detached = try #require(delegate.windows.last)
+        let other = try #require(detached.window as? HarfWindow)
+        #expect(source.selectedTab === first)
+        #expect(detached.selectedTab === moved)
+        #expect(moved.focusedPane === focused)
+        #expect(moved.panes.map { $0.process.shellPid } == pids)
+        other.setFrameOrigin(NSPoint(x: window.frame.minX, y: window.frame.minY - 120))
+        let strip = try #require(other.tabStrip)
+        let start = strip.convert(NSPoint(x: 160, y: strip.bounds.midY), to: nil)
+        let target = try #require(window.tabStrip)
+        let end = target.convert(NSPoint(x: 160, y: target.bounds.midY), to: nil)
+        try drag(other, from: start, to: other.convertPoint(fromScreen: window.convertPoint(toScreen: end)), option: true)
+        #expect(delegate.windows.count == 1)
+        #expect(source.tabs.last === moved)
+        #expect(source.selectedTab === moved)
+        #expect(moved.panes.allSatisfy { $0.window === window && $0.processDelegate === source })
+        #expect(moved.panes.map { $0.process.shellPid } == pids)
+        #expect(moved.customTitle == "جلسة")
+    }
+
+    @Test func multipleWindowsRouteCommandsAndRestoreIndependently() async throws {
+        let app = NSApplication.shared
+        let previousMenu = app.mainMenu
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        var warnings = 0
+        func launch() -> HarfAppDelegate {
+            let delegate = HarfAppDelegate(environment: [
+                "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
+            ], defaults: defaults, runCloseAlert: { _ in
+                warnings += 1
+                return .alertFirstButtonReturn
+            })
+            delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+            return delegate
+        }
+        let quit = Notification(name: NSApplication.willTerminateNotification)
+        var delegate = launch()
+        defer {
+            delegate.applicationWillTerminate(quit)
+            defaults.removePersistentDomain(forName: suite)
+            app.mainMenu = previousMenu
+        }
+        let first = try #require(delegate.windows.first)
+        let window = try #require(first.window)
+        let pane = try #require(first.selectedTab?.focusedPane)
+        first.selectedTab?.customTitle = "Original"
+        pane.send(data: Array("cd /private/tmp\r".utf8)[...])
+        try await waitUntil { TerminalSessionTitle.workingDirectory(shellPID: pane.process.shellPid) == "/private/tmp" }
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            characters: "n", charactersIgnoringModifiers: "n", isARepeat: false, keyCode: 45))
+        #expect(app.mainMenu?.performKeyEquivalent(with: event) == true)
+        try #require(delegate.windows.count == 2)
+        let second = try #require(delegate.windows.last)
+        let other = try #require(second.window)
+        let otherPane = try #require(second.selectedTab?.focusedPane)
+        try await waitUntil { TerminalSessionTitle.workingDirectory(shellPID: otherPane.process.shellPid) == "/private/tmp" }
+        #expect(other !== window && otherPane.process.shellPid != pane.process.shellPid)
+        second.selectedTab?.customTitle = "Second"
+        try performSplitShortcut(in: other, below: false)
+        #expect(first.selectedTab?.panes.count == 1)
+        #expect(second.selectedTab?.panes.count == 2)
+        window.makeKeyAndOrderFront(nil)
+        first.windowDidBecomeMain(Notification(name: NSWindow.didBecomeMainNotification, object: window))
+        try await waitUntil { delegate.windows.last === first }
+        try performMenuItem("File", "New Tab")
+        #expect(first.tabs.count == 2 && second.tabs.count == 1)
+        first.selectedTab?.customTitle = "Front"
+        try performMenuItem("View", "Zoom Out")
+        #expect(pane.font.pointSize == 13 && otherPane.font.pointSize == 13)
+        otherPane.send(data: Array("sleep 1\r".utf8)[...])
+        try await waitUntil { TerminalSessionTitle.hasRunningCommand(shellPID: otherPane.process.shellPid) }
+        #expect(delegate.applicationShouldTerminate(app) == .terminateCancel)
+        #expect(warnings == 1)
+        #expect(!second.windowShouldClose(other))
+        #expect(warnings == 2 && delegate.windows.count == 2)
+        try await waitUntil { !TerminalSessionTitle.hasRunningCommand(shellPID: otherPane.process.shellPid) }
+        delegate.applicationWillTerminate(quit)
+        #expect(WorkspaceSession.loadAll(from: defaults).count == 2)
+        delegate = launch()
+        try #require(delegate.windows.count == 2)
+        let restored = delegate.windows[0]
+        #expect(restored.selectedTab?.customTitle == "Second")
+        #expect(restored.selectedTab?.panes.count == 2)
+        #expect(delegate.selectedTab?.customTitle == "Front")
+        #expect(delegate.tabs.first?.customTitle == "Original")
+        #expect(delegate.tabs.first?.panes.isEmpty == true)
+        let surviving = try #require(restored.selectedTab?.focusedPane)
+        let closing = try #require(delegate.selectedTab?.focusedPane)
+        try await waitUntil { closing.command.atPrompt }
+        try performMenuItem("File", "Close Pane or Tab")
+        #expect(delegate.windows.count == 2 && delegate.tabs.count == 1)
+        let last = try #require(delegate.selectedTab?.focusedPane)
+        try await waitUntil { last.command.atPrompt }
+        try performMenuItem("File", "Close Pane or Tab")
+        try await waitUntil { delegate.windows.count == 1 }
+        #expect(surviving.process.running)
+        #expect(delegate.windows.last === restored)
+        try performMenuItem("File", "New Tab")
+        #expect(restored.tabs.count == 2)
+        restored.window?.close()
+        #expect(delegate.windows.isEmpty)
+        delegate.applicationWillTerminate(quit)
+        #expect(WorkspaceSession.loadAll(from: defaults).count == 1)
+        #expect(WorkspaceSession.load(from: defaults)?.tabs.count == 2)
+    }
+
+    @Test func sessionRestoresNestedLayoutAndLoadsBackgroundTabsOnDemand() async throws {
+        let app = NSApplication.shared
+        let menu = app.mainMenu
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); app.mainMenu = menu }
+        func launch() -> HarfAppDelegate {
+            let delegate = HarfAppDelegate(environment: [
+                "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
+            ], defaults: defaults)
+            delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+            return delegate
+        }
+        func quit(_ delegate: HarfAppDelegate) {
+            delegate.selectedTab?.split.window?.orderOut(nil)
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        }
+        let first = launch()
+        let tab = try #require(first.selectedTab)
+        let window = try #require(tab.split.window)
+        window.setFrame(NSRect(x: 65, y: 90, width: 760, height: 450), display: true)
+        let originalFrame = window.frame
+        tab.customTitle = "مشروع"
+        try performSplitShortcut(in: window, below: false)
+        try performMenuItem("Terminal", "Focus Next Pane")
+        try performSplitShortcut(in: window, below: true)
+        let branch = try #require(tab.split.arrangedSubviews.first as? HarfSplitView)
+        tab.split.setPosition(320, ofDividerAt: 0)
+        branch.setPosition(160, ofDividerAt: 0)
+        let pane = try #require(tab.focusedPane)
+        pane.send(data: Array("cd /private/tmp\r".utf8)[...])
+        try await waitUntil { TerminalSessionTitle.workingDirectory(shellPID: pane.process.shellPid) == "/private/tmp" }
+        try performMenuItem("Terminal", "Zoom Pane")
+        first.addTab(nil)
+        first.selectedTab?.customTitle = "Later"
+        try performMenuItem("Terminal", "Previous Tab")
+        let before = tab.snapshot()
+        quit(first)
+
+        let second = launch()
+        #expect(second.tabs.count == 2)
+        #expect(second.tabs.last?.panes.isEmpty == true)
+        let restored = try #require(second.selectedTab)
+        #expect(restored.split.window?.frame == originalFrame)
+        #expect(restored.customTitle == "مشروع")
+        #expect(restored.isZoomed)
+        #expect(restored.focusedPane === restored.panes.last)
+        let current = try #require(restored.focusedPane)
+        try await waitUntil { TerminalSessionTitle.workingDirectory(shellPID: current.process.shellPid) == "/private/tmp" }
+        let after = restored.snapshot()
+        #expect(after.order == before.order)
+        #expect(after.root?.vertical == true)
+        #expect(after.branch?.vertical == false)
+        #expect(abs((after.root?.fraction ?? 0) - (before.root?.fraction ?? 1)) < 0.01)
+        #expect(abs((after.branch?.fraction ?? 0) - (before.branch?.fraction ?? 1)) < 0.01)
+        quit(second)
+
+        var saved = try #require(WorkspaceSession.load(from: defaults))
+        saved.tabs[1].directories = ["/private/tmp/" + UUID().uuidString]
+        defaults.set(try JSONEncoder().encode(saved), forKey: WorkspaceSession.key)
+        let third = launch()
+        defer { quit(third) }
+        try performMenuItem("Terminal", "Next Tab")
+        #expect(third.selectedTab?.customTitle == "Later")
+        let fallback = try #require(third.selectedTab?.focusedPane)
+        try await waitUntil {
+            TerminalSessionTitle.workingDirectory(shellPID: fallback.process.shellPid)
+                == FileManager.default.homeDirectoryForCurrentUser.path
+        }
+        try performMenuItem("Harf", "Restore Session on Launch")
+        #expect(!WorkspaceSession.enabled(in: defaults))
+        #expect(defaults.data(forKey: WorkspaceSession.key) == nil)
+    }
+
     @Test func tabsAndSplitKeepTheirOwnPTYAndFocus() async throws {
         let app = NSApplication.shared
         let previousMenu = app.mainMenu
         var closeWarnings: [String] = []
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         let delegate = HarfAppDelegate(environment: [
             "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
-        ], runCloseAlert: { alert in
+        ], defaults: defaults, runCloseAlert: { alert in
             closeWarnings.append(alert.messageText)
             return .alertFirstButtonReturn
         })
@@ -512,9 +915,10 @@ struct HarfTests {
         #expect(firstPane.caretFrame.height > 0)
         #expect(secondPane.marks.visible.isEmpty)
         window.contentView?.layoutSubtreeIfNeeded()
-        #expect(!delegate.sessionStatus.isHiddenOrHasHiddenAncestor)
-        #expect(delegate.sessionStatus.stringValue.contains("✓"))
-        #expect(delegate.sessionStatus.frame.width >= delegate.sessionStatus.intrinsicContentSize.width)
+        let sessionStatus = try #require(delegate.windows.last?.sessionStatus)
+        #expect(!sessionStatus.isHiddenOrHasHiddenAncestor)
+        #expect(sessionStatus.stringValue.contains("✓"))
+        #expect(sessionStatus.frame.width >= sessionStatus.intrinsicContentSize.width)
         try await waitUntil { firstPane.monitor.history.first?.text.contains("background-activity") == true }
         #expect(secondPane.monitor.history.isEmpty)
         try performMenuItem("Terminal", "Command History…")
@@ -601,6 +1005,7 @@ struct HarfTests {
             if MTLCreateSystemDefaultDevice() != nil {
                 try performMenuItem("Terminal", "Metal Renderer (Experimental)")
                 #expect(newPane.isUsingMetalRenderer)
+                #expect(TerminalPreferences.load(from: defaults).metal)
             }
             try performMenuItem("File", "Close Pane or Tab")
             try await waitUntil { !newPane.isUsingMetalRenderer }
@@ -616,12 +1021,38 @@ struct HarfTests {
         #expect(delegate.tabs.count == 1)
     }
 
+    @Test func windowControlsStayCenteredInTabStrip() throws {
+        _ = NSApplication.shared
+        let window = HarfWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 520),
+                                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                                backing: .buffered, defer: false)
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        let content = try #require(window.contentView)
+        let strip = HarfTabStrip(frame: NSRect(x: 0, y: content.bounds.height - 36, width: 840, height: 36))
+        strip.autoresizingMask = [.width, .minYMargin]
+        content.addSubview(strip)
+        for width in [840, 720] {
+            window.setContentSize(NSSize(width: width, height: 520))
+            window.displayIfNeeded()
+            content.layoutSubtreeIfNeeded()
+            for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                let button = try #require(window.standardWindowButton(type))
+                let rect = button.convert(button.bounds, to: strip)
+                #expect(rect.midY == strip.bounds.midY)
+            }
+        }
+    }
+
     @Test func numberedShortcutsAndContextMenusUseTheIntendedTab() throws {
         let app = NSApplication.shared
         let previousMenu = app.mainMenu
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         let delegate = HarfAppDelegate(environment: [
             "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
-        ])
+        ], defaults: defaults)
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
         let first = try #require(delegate.selectedTab)
         let window = try #require(first.split.window)
@@ -748,17 +1179,718 @@ struct HarfTests {
         #expect(view.caretTextColor.flatMap(TerminalRGB.init(nativeColor:))?.hex == "#262626")
     }
 
+    @Test func rendererAndTerminalDefaultsSurviveRelaunch() throws {
+        let app = NSApplication.shared
+        let menu = app.mainMenu
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); app.mainMenu = menu }
+        #expect(TerminalPreferences.load(from: defaults) == TerminalPreferences())
+        let metal = MTLCreateSystemDefaultDevice() != nil
+        let settings = TerminalPreferences(cursor: .steadyBar, scrollback: 0, metal: metal, opacity: 80, blur: true)
+        settings.save(to: defaults)
+        #expect(TerminalPreferences.load(from: defaults) == settings)
+        let delegate = HarfAppDelegate(environment: [
+            "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
+        ], defaults: defaults)
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer {
+            delegate.selectedTab?.split.window?.orderOut(nil)
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        }
+        let pane = try #require(delegate.selectedTab?.focusedPane)
+        #expect(pane.isUsingMetalRenderer == metal)
+        let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.8
+        #expect(abs(pane.backgroundOpacity - alpha) < 0.001)
+        #expect(pane.terminalStateSnapshot().cursorStyle == .steadyBar)
+        pane.feed(text: String(repeating: "test\r\n", count: 100))
+        let state = try #require(pane.terminalContentSnapshot(region: .rows(0..<0)))
+        #expect(state.liveTopRow == state.capturedRange.lowerBound)
+        if metal {
+            try performMenuItem("Terminal", "Metal Renderer (Experimental)")
+            #expect(!pane.isUsingMetalRenderer)
+            #expect(!TerminalPreferences.load(from: defaults).metal)
+            #expect(abs(pane.backgroundOpacity - alpha) < 0.001)
+        }
+    }
+
+    @Test func scrollbackChangesKeepTheLiveScreen() throws {
+        _ = NSApplication.shared
+        let pane = makeTerminal(frame: NSRect(x: 0, y: 0, width: 640, height: 240))
+        let limited = TerminalPreferences(cursor: .steadyUnderline, scrollback: 500)
+        let disabled = TerminalPreferences(scrollback: 0)
+        func historyRows() throws -> Int {
+            let state = try #require(pane.terminalContentSnapshot(region: .rows(0..<0)))
+            return state.liveTopRow - state.capturedRange.lowerBound
+        }
+        pane.feed(text: String(repeating: "line\r\n", count: 650) + "last")
+        #expect(try historyRows() > 500)
+        let live = pane.terminalStateSnapshot().visibleRows.map(\.text)
+        pane.updatePreferences(from: .init(), to: limited)
+        #expect(try historyRows() == 500)
+        #expect(pane.terminalStateSnapshot().visibleRows.map(\.text) == live)
+        pane.updatePreferences(from: limited, to: disabled)
+        #expect(try historyRows() == 0)
+        #expect(pane.terminalStateSnapshot().visibleRows.map(\.text) == live)
+        pane.updatePreferences(from: disabled, to: limited)
+        pane.feed(text: String(repeating: "more\r\n", count: 20))
+        #expect(try historyRows() > 0)
+    }
+
+    @Test func keyboardShortcutsRecordApplyAndReset() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let app = NSApplication.shared
+        let previousMenu = app.mainMenu
+        let delegate = HarfAppDelegate(environment: [
+            "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
+        ], defaults: defaults)
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer {
+            delegate.selectedTab?.split.window?.orderOut(nil)
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            defaults.removePersistentDomain(forName: suite)
+            app.mainMenu = previousMenu
+        }
+        let pane = try #require(delegate.selectedTab?.focusedPane)
+        let window = try #require(pane.window)
+        func key(_ value: String) throws -> NSEvent {
+            try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                characters: value, charactersIgnoringModifiers: value, isARepeat: false, keyCode: 40))
+        }
+        try performMenuItem("Harf", "Keyboard Shortcuts…")
+        let panel = try #require(window.attachedSheet)
+        let root = try #require(panel.contentView)
+        root.layoutSubtreeIfNeeded()
+        let controls = buttons(in: root)
+        let split = try #require(controls.first { $0.accessibilityLabel() == "Split Right" })
+        #expect(!descendants(of: root).contains { $0 is TerminalView })
+        #expect(split.visibleRect.height > 0)
+        #expect(try #require(controls.first { $0.accessibilityLabel() == "New Tab" }).visibleRect.height > 0)
+        let tab = try #require(controls.first { $0.accessibilityLabel() == "New Tab" })
+        let apply = try #require(controls.first { $0.title == "Apply" })
+        #expect(root.bounds.contains(apply.convert(apply.bounds, to: root)))
+        split.performClick(nil)
+        panel.sendEvent(try key("t"))
+        #expect(split.title == "Press keys…")
+        panel.sendEvent(try key("k"))
+        #expect(split.title == "⌘K")
+        tab.performClick(nil)
+        panel.sendEvent(try key("d"))
+        try selectSettings("General", in: root)
+        try selectSettings("Shortcuts", in: root)
+        #expect(tab.title == "⌘D")
+        #expect(KeyboardShortcuts.load(from: defaults)[.newTab].key == "t")
+        apply.performClick(nil)
+        try await waitUntil { window.attachedSheet == nil && KeyboardShortcuts.load(from: defaults)[.newTab].key == "d" }
+        let splitKey = try key("k")
+        #expect(window.performKeyEquivalent(with: splitKey))
+        #expect(delegate.selectedTab?.panes.count == 2)
+        let tabKey = try key("d")
+        #expect(app.mainMenu?.performKeyEquivalent(with: tabKey) == true)
+        #expect(delegate.tabs.count == 2)
+        try performMenuItem("Harf", "Keyboard Shortcuts…")
+        let resetButtons = buttons(in: try #require(window.attachedSheet?.contentView))
+        try #require(resetButtons.first { $0.title == "Restore Defaults" }).performClick(nil)
+        try #require(resetButtons.first { $0.title == "Apply" }).performClick(nil)
+        try await waitUntil { window.attachedSheet == nil && KeyboardShortcuts.load(from: defaults)[.newTab].key == "t" }
+        try performSplitShortcut(in: window, below: false)
+    }
+
+    @Test func liveConfigWatchesCreationReplacementAndRemoval() async throws {
+        let files = FileManager.default
+        let dir = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("config/harf/harf.toml")
+        var saves: [String] = []
+        var watcher: ConfigurationWatcher? = ConfigurationWatcher(url: url) { result in
+            saves.append((try? result.get()) ?? "error")
+        }
+        try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("first".utf8).write(to: url)
+        try await waitUntil { saves == ["first"] }
+        for value in ["a", "b", "final"] {
+            try Data(value.utf8).write(to: url, options: .atomic)
+        }
+        try await waitUntil { saves == ["first", "final"] }
+        try Data("in-place".utf8).write(to: url)
+        try await waitUntil { saves.last == "in-place" }
+        try files.removeItem(at: url)
+        try await waitUntil { saves.last == "" }
+        try Data("recreated".utf8).write(to: url, options: .atomic)
+        try await waitUntil { saves.last == "recreated" }
+        try Data("ignored".utf8).write(to: url.deletingLastPathComponent().appendingPathComponent("unrelated"))
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(saves == ["first", "final", "in-place", "", "recreated"])
+        watcher?.schedule()
+        watcher = nil
+        try Data("stopped".utf8).write(to: url)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(saves.last == "recreated")
+    }
+
+    @Test func liveConfigKeepsLastGoodSettingsAndDefersEdits() async throws {
+        let app = NSApplication.shared
+        let previousMenu = app.mainMenu
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(suite + ".toml")
+        try Data("font.size = 15".utf8).write(to: url)
+        let delegate = HarfAppDelegate(environment: [
+            "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
+        ], defaults: defaults, configurationURL: url)
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer {
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            try? FileManager.default.removeItem(at: url)
+            defaults.removePersistentDomain(forName: suite)
+            app.mainMenu = previousMenu
+        }
+        let first = try #require(delegate.windows.first)
+        let pane = try #require(first.selectedTab?.focusedPane)
+        let pid = pane.process.shellPid
+        try performMenuItem("File", "New Window")
+        let other = try #require(delegate.selectedTab?.focusedPane)
+        let window = try #require(other.window)
+        try Data("font.size = 20\nwindow.opacity =".utf8).write(to: url, options: .atomic)
+        try await waitUntil { delegate.configurationError != nil }
+        #expect(first.sessionStatus.stringValue.contains("⚠"))
+        #expect(pane.font.pointSize == 15 && other.font.pointSize == 15)
+        #expect(window.attachedSheet == nil)
+        try Data("font.size = 19".utf8).write(to: url, options: .atomic)
+        try await waitUntil { pane.font.pointSize == 19 && other.font.pointSize == 19 }
+        #expect(delegate.configurationError == nil)
+        #expect(!first.sessionStatus.stringValue.contains("⚠"))
+        try performMenuItem("Harf", "Settings…")
+        let root = try #require(window.attachedSheet?.contentView)
+        try Data("font.size = 21".utf8).write(to: url)
+        try await Task.sleep(for: .milliseconds(650))
+        #expect(pane.font.pointSize == 19)
+        try #require(buttons(in: root).first { $0.title == "Cancel" }).performClick(nil)
+        try await waitUntil { pane.font.pointSize == 21 }
+        try performMenuItem("Harf", "Live Config Reload")
+        #expect(!defaults.bool(forKey: "liveConfigReload"))
+        try Data("font.size = 22".utf8).write(to: url)
+        try await Task.sleep(for: .milliseconds(550))
+        #expect(pane.font.pointSize == 21)
+        try performMenuItem("Harf", "Reload Configuration")
+        #expect(pane.font.pointSize == 22)
+        try Data("font.size = 23".utf8).write(to: url)
+        try performMenuItem("Harf", "Live Config Reload")
+        try await waitUntil { pane.font.pointSize == 23 }
+        try FileManager.default.removeItem(at: url)
+        try await waitUntil { pane.font.pointSize == 14 && other.font.pointSize == 14 }
+        #expect(pane.process.running && pane.process.shellPid == pid)
+    }
+
+    @Test func tomlValidatesSettingsAndRejectsTypos() throws {
+        _ = NSApplication.shared
+        let parsed = try HarfConfiguration.parse("""
+        # إعدادات حرف
+        [font]
+        family = 'Menlo'
+        arabic_family = "Geeza Pro"
+        size = 15
+        line_height = 1.2
+        [window]
+        opacity = 0.95
+        padding = 12
+        blur = true
+        [terminal]
+        scrollback = 10_000
+        cursor = "steadyBar"
+        renderer = "auto"
+        [arabic]
+        direction = "rtl"
+        bidi = true
+        shaping = true
+        """)
+        let fonts = parsed.fonts(over: .init())
+        #expect(fonts.primary != nil && fonts.arabic != nil)
+        #expect(fonts.height == 120 && fonts.size == 15)
+        let prefs = parsed.preferences(over: .init(metal: true))
+        #expect(prefs == TerminalPreferences(cursor: .steadyBar, scrollback: 10000, opacity: 95, blur: true))
+        #expect(parsed.direction.presentationMode == .implicitRightToLeft)
+        #expect(parsed.padding == 12)
+        for invalid in ["[unknown]", "font.sze = 14", "font.size = 0", "font.size = '18'",
+                        "font.size = 15\nfont.size = 16", "[terminal", "window.blur = 1",
+                        "window.opacity = nan", "window.opacity = 0.58", "terminal.renderer = 'gpu'",
+                        "font.family = 'HarfMissingFamily123'", "arabic.direction = 'typo'",
+                        "terminal.scrollback = -1", "terminal.cursor = 'unknown'", "window.padding = 49"] {
+            #expect(throws: (any Error).self) { try HarfConfiguration.parse(invalid) }
+        }
+    }
+
+    @Test func tomlTemplateAndBoundedFileRead() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = HarfConfiguration.location(environment: ["XDG_CONFIG_HOME": dir.path])
+        #expect(url.path == dir.path + "/harf/harf.toml")
+        #expect(try HarfConfiguration.read(at: url).keys.isEmpty)
+        try HarfConfiguration.createIfMissing(at: url)
+        #expect(try HarfConfiguration.read(at: url).keys.isEmpty)
+        try Data("font.size = 20".utf8).write(to: url)
+        try HarfConfiguration.createIfMissing(at: url)
+        #expect(try HarfConfiguration.read(at: url).fonts(over: .init()).size == 20)
+        for data in [Data([0xff]), Data(repeating: 32, count: 65537)] {
+            try data.write(to: url)
+            #expect(throws: (any Error).self) { try HarfConfiguration.read(at: url) }
+        }
+    }
+
+    @Test func tomlReloadPreservesGUIAndLivePanes() async throws {
+        let app = NSApplication.shared
+        let previousMenu = app.mainMenu
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(suite + ".toml")
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            defaults.removePersistentDomain(forName: suite)
+            app.mainMenu = previousMenu
+        }
+        defaults.set(try JSONEncoder().encode(TerminalFonts(size: 16)), forKey: TerminalFonts.key)
+        TerminalPreferences(cursor: .steadyUnderline).save(to: defaults)
+        try Data("font.size = 18\nterminal.cursor = 'steadyBar'\nwindow.padding = 12".utf8).write(to: url)
+        let delegate = HarfAppDelegate(environment: [
+            "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
+        ], defaults: defaults, configurationURL: url)
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer { delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification)) }
+        let pane = try #require(delegate.selectedTab?.focusedPane)
+        let window = try #require(pane.window)
+        let pid = pane.process.shellPid
+        #expect(pane.font.pointSize == 18)
+        #expect(pane.terminalStateSnapshot().cursorStyle == .steadyBar)
+        #expect(delegate.selectedTab?.view.superview?.frame.minX == 12)
+        try performMenuItem("Harf", "Settings…")
+        let root = try #require(window.attachedSheet?.contentView)
+        func picker(_ name: String) throws -> NSPopUpButton {
+            try #require(descendants(of: root).compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == name })
+        }
+        try selectSettings("Appearance", in: root)
+        #expect(try !picker("Font size").isEnabled)
+        try picker("Line height").selectItem(withTitle: "120%")
+        try selectSettings("Terminal", in: root)
+        #expect(try !picker("Cursor").isEnabled)
+        try picker("Scrollback").selectItem(at: 1)
+        try #require(buttons(in: root).first { $0.title == "Apply" }).performClick(nil)
+        try await waitUntil { window.attachedSheet == nil && pane.lineSpacing == 1.2 }
+        #expect(TerminalFonts.load(from: defaults) == TerminalFonts(size: 16, height: 120))
+        #expect(TerminalPreferences.load(from: defaults) == TerminalPreferences(cursor: .steadyUnderline, scrollback: 500))
+        try performMenuItem("File", "New Window")
+        let other = try #require(delegate.selectedTab?.focusedPane)
+        #expect(other.font.pointSize == 18)
+        try Data("font.size = 20\nwindow.padding = -1".utf8).write(to: url)
+        #expect(throws: (any Error).self) { try delegate.reloadConfiguration() }
+        #expect(pane.font.pointSize == 18 && other.font.pointSize == 18)
+        try Data("font.size = 20\narabic.bidi = false".utf8).write(to: url)
+        try performMenuItem("Harf", "Reload Configuration")
+        #expect(pane.font.pointSize == 20 && other.font.pointSize == 20)
+        #expect(pane.bidiHostPolicy == .legacyLeftToRight)
+        #expect(pane.terminalStateSnapshot().cursorStyle == .steadyUnderline)
+        try FileManager.default.removeItem(at: url)
+        try delegate.reloadConfiguration()
+        #expect(pane.font.pointSize == 16 && other.font.pointSize == 16)
+        #expect(pane.process.shellPid == pid && pane.process.running)
+        #expect(pane.bidiHostPolicy == .respectTerminal)
+    }
+
+    @Test func quickTerminalHotKeyRoutesAndUnregisters() throws {
+        let app = NSApplication.shared
+        let previousDelegate = app.delegate
+        let previousMenu = app.mainMenu
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let delegate = HarfAppDelegate(environment: [
+            "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
+        ], defaults: defaults)
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        let key = QuickHotKey()
+        defer {
+            key.stop()
+            app.delegate = previousDelegate
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            defaults.removePersistentDomain(forName: suite)
+            app.mainMenu = previousMenu
+        }
+        app.delegate = delegate
+        // A running copy of Harf or another app may already own a shortcut.
+        let available = QuickShortcut.allCases.filter { $0 != .off && key.register($0) }
+        guard !available.isEmpty else {
+            print("Quick Terminal hot key test skipped because all three combinations are in use.")
+            return
+        }
+        var event: EventRef?
+        try #require(CreateEvent(nil, OSType(kEventClassKeyboard), UInt32(kEventHotKeyPressed),
+                                 0, 0, &event) == noErr)
+        defer { ReleaseEvent(event) }
+        var id = EventHotKeyID(signature: 0x48617266, id: 1)
+        try #require(SetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                       EventParamType(typeEventHotKeyID), MemoryLayout<EventHotKeyID>.size, &id) == noErr)
+        #expect(SendEventToEventTarget(event, GetApplicationEventTarget()) == noErr)
+        let window = try #require(delegate.quickWindow?.window)
+        #expect(window.isVisible)
+        #expect(key.register(.off))
+        _ = SendEventToEventTarget(event, GetApplicationEventTarget())
+        #expect(window.isVisible)
+    }
+
+    @Test func quickTerminalKeepsLivePanesAndStaysOutOfRestore() async throws {
+        let app = NSApplication.shared
+        let previousMenu = app.mainMenu
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let delegate = HarfAppDelegate(environment: [
+            "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
+        ], defaults: defaults)
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer {
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            defaults.removePersistentDomain(forName: suite)
+            app.mainMenu = previousMenu
+        }
+        let regular = try #require(delegate.windows.first)
+        let original = try #require(regular.selectedTab)
+        original.customTitle = "Main project"
+        #expect(delegate.quickWindow == nil)
+        try performMenuItem("View", "Toggle Quick Terminal")
+        let quick = try #require(delegate.quickWindow)
+        let window = try #require(quick.window)
+        #expect(window.isVisible && window.level == .floating)
+        #expect(window.collectionBehavior.contains(.canJoinAllSpaces))
+        let tab = try #require(quick.selectedTab)
+        try performSplitShortcut(in: window, below: false)
+        let pids = tab.panes.map { $0.process.shellPid }
+        #expect(pids.count == 2)
+        delegate.toggleQuickTerminal()
+        #expect(!window.isVisible)
+        #expect(delegate.windows.last === regular)
+        try performMenuItem("View", "Toggle Quick Terminal")
+        #expect(delegate.windows.count == 2)
+        #expect(delegate.quickWindow === quick && quick.selectedTab === tab)
+        #expect(window.isVisible)
+        #expect(tab.panes.map { $0.process.shellPid } == pids)
+        #expect(tab.panes.allSatisfy { $0.process.running })
+        try performMenuItem("Harf", "Settings…")
+        let root = try #require(window.attachedSheet?.contentView)
+        let picker = try #require(descendants(of: root).compactMap { $0 as? NSPopUpButton }.first {
+            $0.accessibilityLabel() == "Quick Terminal shortcut"
+        })
+        #expect(picker.titleOfSelectedItem == "⌃⌥Space")
+        picker.selectItem(withTitle: "Off")
+        delegate.toggleQuickTerminal()
+        #expect(window.isVisible)
+        try #require(buttons(in: root).first { $0.title == "Apply" }).performClick(nil)
+        try await waitUntil { window.attachedSheet == nil && QuickShortcut.load(from: defaults) == .off }
+        delegate.toggleQuickTerminal()
+        let main = try #require(regular.window)
+        main.close()
+        #expect(!delegate.applicationShouldTerminateAfterLastWindowClosed(app))
+        let saved = WorkspaceSession.loadAll(from: defaults)
+        #expect(saved.count == 1 && saved.first?.tabs.first?.title == "Main project")
+        #expect(!delegate.applicationShouldHandleReopen(app, hasVisibleWindows: false))
+        #expect(window.isVisible)
+        window.close()
+        #expect(delegate.quickWindow == nil)
+        #expect(delegate.applicationShouldTerminateAfterLastWindowClosed(app))
+    }
+
+    @Test func quickTerminalUsesTopOfVisibleScreen() {
+        let bounds = NSRect(x: -1600, y: 45, width: 1600, height: 1000)
+        let frame = QuickTerminal.frame(in: bounds)
+        #expect(frame == NSRect(x: -1600, y: 595, width: 1600, height: 450))
+    }
+
+    @Test func commandPaletteSearchesArabicAndDispatchesAfterDismissal() async throws {
+        let app = NSApplication.shared
+        let previousMenu = app.mainMenu
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.set(false, forKey: WorkspaceSession.preference)
+        let delegate = HarfAppDelegate(environment: [
+            "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
+        ], defaults: defaults)
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer {
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            defaults.removePersistentDomain(forName: suite)
+            app.mainMenu = previousMenu
+        }
+        let window = try #require(delegate.windows.last?.window)
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "P",
+            charactersIgnoringModifiers: "P", isARepeat: false, keyCode: 35))
+        func openPalette() throws -> (NSSearchField, NSTableView, NSButton) {
+            try #require(app.mainMenu?.performKeyEquivalent(with: event) == true)
+            let content = try #require(window.attachedSheet?.contentView)
+            content.layoutSubtreeIfNeeded()
+            let search = try #require(content.subviews.compactMap { $0 as? NSSearchField }.first)
+            let tables = content.subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSTableView }
+            let table = try #require(tables.first)
+            let run = try #require(buttons(in: content).first { $0.title == "Run" })
+            return (search, table, run)
+        }
+        func type(_ query: String, in field: NSSearchField) {
+            field.stringValue = query
+            NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: field)
+        }
+        let (settings, settingsTable, show) = try openPalette()
+        type("إعدادات", in: settings)
+        try #require(settingsTable.numberOfRows == 1)
+        show.performClick(nil)
+        try await waitUntil { window.attachedSheet is TerminalSettingsPanel }
+        let root = try #require(window.attachedSheet?.contentView)
+        try #require(buttons(in: root).first { $0.title == "Cancel" }).performClick(nil)
+        try await waitUntil { window.attachedSheet == nil }
+        let (search, table, run) = try openPalette()
+        type("Zoom Pane", in: search)
+        #expect(table.numberOfRows == 0)
+        #expect(!run.isEnabled)
+        type("يمين تقسيم", in: search)
+        try #require(table.numberOfRows == 1)
+        #expect(table.selectedRow == 0)
+        run.performClick(nil)
+        try await waitUntil { window.attachedSheet == nil && delegate.selectedTab?.panes.count == 2 }
+        delegate.workspaces.runAlert = { alert in
+            (alert.accessoryView as? NSTextField)?.stringValue = "مشروعي"
+            return .alertFirstButtonReturn
+        }
+        try performMenuItem("Workspaces", "Save Current Window…")
+        let (next, results, open) = try openPalette()
+        type("مشروعي OPEN", in: next)
+        try #require(results.numberOfRows == 1)
+        open.performClick(nil)
+        try await waitUntil { delegate.windows.count == 2 }
+        #expect(delegate.selectedTab?.panes.count == 2)
+    }
+
+    @Test func paletteShortcutKeepsExistingUserAssignment() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let previous = KeyBinding("p", [.command, .shift])
+        defaults.set(try JSONEncoder().encode(["history": previous]), forKey: "shortcuts.v1")
+        let loaded = KeyboardShortcuts.load(from: defaults)
+        #expect(loaded[.history] == previous)
+        #expect(loaded[.palette] == KeyBinding("p", [.command, .option]))
+    }
+
+    @Test func legacyNewWindowShortcutKeepsUserBinding() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(try JSONEncoder().encode(["history": KeyBinding("n")]), forKey: "shortcuts.v1")
+        let loaded = KeyboardShortcuts.load(from: defaults)
+        #expect(loaded[.history] == KeyBinding("n"))
+        #expect(loaded[.newWindow] == KeyBinding("n", [.command, .shift]))
+    }
+
+    @Test func keyboardShortcutsProtectShellAndReservedKeys() {
+        var shortcuts = KeyboardShortcuts()
+        for key in [KeyBinding("r", .control), KeyBinding("x", []), KeyBinding("q"), KeyBinding("n"), KeyBinding("1"),
+                    KeyBinding("c"), KeyBinding("="), KeyBinding("d")] {
+            #expect(shortcuts.assign(key, to: .history) != nil)
+        }
+        #expect(shortcuts[.history] == ShortcutAction.history.definition.binding)
+    }
+
+    private func selectSettings(_ title: String, in root: NSView) throws {
+        let sections = try #require(descendants(of: root).compactMap { $0 as? NSSegmentedControl }.first)
+        let index = try #require((0..<sections.segmentCount).first { sections.label(forSegment: $0) == title })
+        sections.selectedSegment = index
+        #expect(sections.sendAction(sections.action, to: sections.target))
+        root.layoutSubtreeIfNeeded()
+    }
+
+    @Test func settingsCancelDiscardsAllSections() async throws {
+        _ = NSApplication.shared
+        let parent = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 550),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        parent.makeKeyAndOrderFront(nil)
+        defer { parent.orderOut(nil) }
+        let panel = TerminalSettingsPanel(values: .init(fonts: .init(), preferences: .init(),
+            restoreSession: true, notifications: false, updates: true, shortcuts: .init()))
+        panel.present(from: parent, section: .general) { _ in Issue.record("Cancel applied settings") }
+        let root = try #require(panel.contentView)
+        let restore = try #require(buttons(in: root).first { $0.title == "Restore Session on Launch" })
+        restore.performClick(nil)
+        try selectSettings("Appearance", in: root)
+        let size = try #require(descendants(of: root).compactMap { $0 as? NSPopUpButton }.first {
+            $0.accessibilityLabel() == "Font size"
+        })
+        size.selectItem(withTitle: "20 pt")
+        try selectSettings("General", in: root)
+        #expect(restore.state == .off)
+        try #require(buttons(in: root).first { $0.title == "Cancel" }).performClick(nil)
+        try await waitUntil { parent.attachedSheet == nil }
+    }
+
+    @Test func fontSettingsPreviewApplyAndZoom() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let app = NSApplication.shared
+        let previousMenu = app.mainMenu
+        let delegate = HarfAppDelegate(environment: [
+            "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
+        ], defaults: defaults)
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer {
+            delegate.selectedTab?.split.window?.orderOut(nil)
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            defaults.removePersistentDomain(forName: suite)
+            app.mainMenu = previousMenu
+        }
+        let pane = try #require(delegate.selectedTab?.focusedPane)
+        let window = try #require(pane.window)
+        let pid = pane.process.shellPid
+        try performMenuItem("Harf", "Settings…")
+        let sheet = try #require(window.attachedSheet)
+        let root = try #require(sheet.contentView)
+        root.layoutSubtreeIfNeeded()
+        #expect(buttons(in: root).contains { $0.title == "Restore Session on Launch" })
+        #expect(!descendants(of: root).contains { $0 is TerminalView })
+        func picker(_ title: String) throws -> NSPopUpButton {
+            try #require(descendants(of: root).compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == title })
+        }
+        try selectSettings("Terminal", in: root)
+        let controls = descendants(of: root)
+        let cursor = try picker("Cursor")
+        let limit = try picker("Scrollback")
+        let renderer = try picker("Renderer")
+        #expect(renderer.titleOfSelectedItem == "Core Graphics")
+        cursor.selectItem(withTitle: "Blinking Bar")
+        limit.selectItem(at: 1)
+        #expect(limit.sendAction(limit.action, to: limit.target))
+        #expect(controls.contains { ($0 as? NSTextField)?.stringValue.contains("discards older") == true })
+        for control in [cursor, limit, renderer] {
+            #expect(root.bounds.contains(control.convert(control.bounds, to: root)))
+        }
+        try selectSettings("Appearance", in: root)
+        let primary = try picker("Programming font")
+        let arabic = try picker("Arabic fallback")
+        let size = try picker("Font size")
+        let height = try picker("Line height")
+        let preview = try #require(descendants(of: root).compactMap { $0 as? TerminalView }.first)
+        let apply = try #require(buttons(in: root).first { $0.title == "Apply" })
+        for control in [primary, arabic, size, height, preview, apply] as [NSView] {
+            #expect(root.bounds.contains(control.convert(control.bounds, to: root)))
+        }
+        #expect(primary.numberOfItems > 1)
+        #expect(arabic.numberOfItems > 1)
+        primary.selectItem(withTitle: "Menlo")
+        arabic.selectItem(at: 1)
+        size.selectItem(withTitle: "18 pt")
+        height.selectItem(withTitle: "120%")
+        #expect(size.sendAction(size.action, to: size.target))
+        #expect(preview.font.pointSize == 18)
+        #expect(preview.lineSpacing == 1.2)
+        try selectSettings("Terminal", in: root)
+        #expect(try picker("Cursor").titleOfSelectedItem == "Blinking Bar")
+        try selectSettings("Appearance", in: root)
+        #expect(try picker("Font size").titleOfSelectedItem == "18 pt")
+        #expect(descendants(of: root).contains { $0 === preview })
+        #expect(pane.font.pointSize == 14)
+        apply.performClick(nil)
+        try await waitUntil { window.attachedSheet == nil && pane.font.pointSize == 18 }
+        #expect(TerminalPreferences.load(from: defaults) == TerminalPreferences(cursor: .blinkBar, scrollback: 500))
+        #expect(pane.terminalStateSnapshot().cursorStyle == .blinkBar)
+        let saved = TerminalFonts.load(from: defaults)
+        #expect(saved.primary != nil)
+        #expect(saved.arabic != nil)
+        #expect(pane.font.fontName == saved.primary)
+        #expect(pane.fallbackFonts.first?.fontName == saved.arabic)
+        #expect(pane.lineSpacing == 1.2)
+        let plus = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "+",
+            charactersIgnoringModifiers: "+", isARepeat: false, keyCode: 24
+        ))
+        #expect(app.mainMenu?.performKeyEquivalent(with: plus) == true)
+        #expect(pane.font.pointSize == 19)
+        delegate.addTab(nil)
+        let next = try #require(delegate.selectedTab?.focusedPane)
+        #expect(next.font.pointSize == 19)
+        #expect(next.terminalStateSnapshot().cursorStyle == .blinkBar)
+        #expect(next.fallbackFonts.first?.fontName == saved.arabic)
+        try performCommandNumber(0, in: window)
+        #expect(pane.font.pointSize == 18)
+        #expect(next.font.pointSize == 18)
+        try performMenuItem("View", "Zoom Out")
+        #expect(next.font.pointSize == 17)
+        #expect(TerminalFonts.load(from: defaults).size == 18)
+        #expect(pane.process.shellPid == pid)
+        #expect(pane.process.running)
+    }
+
+    @Test func backgroundSettingsApplyAndRemoveBlur() async throws {
+        let app = NSApplication.shared
+        let menu = app.mainMenu
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let delegate = HarfAppDelegate(environment: [
+            "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
+        ], defaults: defaults)
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer {
+            delegate.selectedTab?.split.window?.orderOut(nil)
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            defaults.removePersistentDomain(forName: suite)
+            app.mainMenu = menu
+        }
+        let first = try #require(delegate.selectedTab?.focusedPane)
+        let window = try #require(first.window)
+        let content = try #require(window.contentView)
+        func applyOpacity(_ value: String, blur: Bool) async throws {
+            try performMenuItem("Harf", "Settings…")
+            let root = try #require(window.attachedSheet?.contentView)
+            try selectSettings("Appearance", in: root)
+            let picker = try #require(descendants(of: root).compactMap { $0 as? NSPopUpButton }.first {
+                $0.accessibilityLabel() == "Background opacity"
+            })
+            let toggle = try #require(buttons(in: root).first { $0.title == "Blur behind window" })
+            picker.selectItem(withTitle: value)
+            #expect(picker.sendAction(picker.action, to: picker.target))
+            #expect(toggle.isEnabled == (value != "100%"))
+            if toggle.isEnabled { toggle.state = blur ? .on : .off }
+            let apply = try #require(buttons(in: root).first { $0.title == "Apply" })
+            apply.performClick(nil)
+            try await waitUntil { window.attachedSheet == nil }
+        }
+        #expect(window.isOpaque)
+        try await applyOpacity("75%", blur: true)
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        #expect(window.isOpaque == reduced)
+        #expect(window.alphaValue == 1)
+        #expect(content.subviews.compactMap { $0 as? NSVisualEffectView }.count == (reduced ? 0 : 1))
+        #expect(TerminalPreferences.load(from: defaults).opacity == 75)
+        delegate.addTab(nil)
+        let second = try #require(delegate.selectedTab?.focusedPane)
+        for pane in [first, second] {
+            #expect(pane.backgroundOpacity == (reduced ? 1 : 0.75))
+            #expect(pane.nativeForegroundColor.alphaComponent == 1)
+        }
+        try await applyOpacity("75%", blur: false)
+        #expect(!content.subviews.contains { $0 is NSVisualEffectView })
+        try await applyOpacity("100%", blur: false)
+        #expect(window.isOpaque)
+        #expect(first.backgroundOpacity == 1 && second.backgroundOpacity == 1)
+    }
+
     @Test func colorEditorAppliesToOpenAndNewTabsAndPersists() async throws {
         let suite = "com.siliconile.harf.tests.colors.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         #expect(TerminalColorSettings.load(from: defaults).choice == .apprentice)
+        TerminalPreferences(opacity: 75).save(to: defaults)
 
         let app = NSApplication.shared
         let previousMenu = app.mainMenu
         let delegate = HarfAppDelegate(environment: [
             "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin", "ZDOTDIR": "/var/empty"
-        ], colorDefaults: defaults)
+        ], defaults: defaults)
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
         let original = try #require(delegate.selectedTab)
         let window = try #require(original.split.window)
@@ -786,6 +1918,7 @@ struct HarfTests {
         #expect(NSApp.sendAction(try #require(foreground.action), to: foreground.target, from: foreground))
         #expect(NSApp.sendAction(try #require(red.action), to: red.target, from: red))
         #expect(TerminalColorSettings.load(from: defaults).choice == .apprentice)
+        TerminalPreferences(opacity: 75).save(to: defaults)
 
         let apply = try #require(buttons(in: content).first { $0.title == "Apply" })
         apply.performClick(nil)
@@ -799,6 +1932,7 @@ struct HarfTests {
         for tab in [original, second, third] {
             let pane = try #require(tab.focusedPane)
             let live = try #require(pane.terminalContentSnapshot(region: .viewport))
+            #expect(pane.backgroundOpacity == (NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.75))
             #expect(live.foregroundColor == saved.scheme.foreground.terminalColor)
             #expect(live.palette[1] == saved.scheme.ansi[1].terminalColor)
         }
@@ -867,11 +2001,11 @@ struct HarfTests {
         return try #require(rep.representation(using: .png, properties: [:]))
     }
 
-    private func waitUntil(_ condition: () -> Bool) async throws {
+    private func waitUntil(_ condition: () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while !condition(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
-        try #require(condition())
+        try #require(condition(), sourceLocation: sourceLocation)
     }
 }

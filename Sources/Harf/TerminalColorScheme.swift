@@ -116,9 +116,9 @@ struct TerminalColorScheme: Codable, Equatable {
     )
 
     @MainActor
-    func apply(to view: TerminalView) {
+    func apply(to view: TerminalView, opacity: CGFloat = 1) {
         view.nativeForegroundColor = foreground.nativeColor
-        view.nativeBackgroundColor = background.nativeColor
+        view.nativeBackgroundColor = background.nativeColor.withAlphaComponent(opacity)
         (view as? HarfTerminalView)?.marks.needsDisplay = true
         view.caretColor = cursor.nativeColor
         view.caretTextColor = cursorText.nativeColor

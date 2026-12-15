@@ -6,7 +6,7 @@ import SwiftTerm
 struct Harf {
     static func main() {
         let app = NSApplication.shared
-        let delegate = HarfAppDelegate()
+        let delegate = HarfAppDelegate(configurationURL: HarfConfiguration.location())
         app.delegate = delegate
         app.setActivationPolicy(.regular)
         withExtendedLifetime(delegate) { app.run() }
@@ -14,13 +14,17 @@ struct Harf {
 }
 
 @MainActor
-func makeTerminal(frame: NSRect, scheme: TerminalColorScheme = .apprentice) -> HarfTerminalView {
-    let options = TerminalOptions(cursorStyle: .steadyBlock, scrollback: 2_000, maximumOscBytes: 8 * 1024 * 1024)
+func makeTerminal(frame: NSRect, scheme: TerminalColorScheme = .apprentice,
+                  fonts: TerminalFonts = TerminalFonts(), preferences: TerminalPreferences = .init(), configuration: HarfConfiguration = .init()) -> HarfTerminalView {
+    let options = TerminalOptions(cursorStyle: preferences.cursor, scrollback: preferences.scrollback,
+                                  initialBidiState: configuration.direction, maximumOscBytes: 8 * 1024 * 1024)
     let view = HarfTerminalView(
         frame: frame,
-        font: .monospacedSystemFont(ofSize: 14, weight: .regular),
+        font: fonts.font,
         options: options
     )
+    if !configuration.bidi { view.bidiHostPolicy = .legacyLeftToRight }
+    fonts.apply(to: view)
     scheme.apply(to: view)
     view.findBarProvider = { HarfFindBar() }
     view.suspendsRenderingWhenNotVisible = true
